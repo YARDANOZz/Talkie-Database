@@ -1,0 +1,287 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\ChatRoom;
+use App\Models\MenfessPost;
+use App\Models\TalkieUser;
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\TestCase;
+
+class TalkieIntegrationTest extends TestCase
+{
+    use RefreshDatabase;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->seed();
+    }
+
+    public function test_initial_database_has_no_non_user_posts_or_messages(): void
+    {
+        $this->getJson('/api/menfess')
+            ->assertOk()
+            ->assertExactJson(['data' => []]);
+
+        $this->getJson('/api/chats')
+            ->assertOk()
+            ->assertExactJson(['data' => []]);
+    }
+
+    public function test_api_multi_user_menfess_and_chat_sync(): void
+    {
+        $this->getJson('/api/health')
+            ->assertOk()
+            ->assertJson(['status' => 'ok']);
+
+        $userA = 'andi.250121099@unimal.ac.id';
+        $userB = 'budi.240121011@unimal.ac.id';
+
+        $this->postJson('/api/users/sync', [
+            'email' => $userA,
+            'campus_short_name' => 'Unimal',
+            'campus_full_name' => 'Universitas Malikussaleh',
+            'angkatan' => '25',
+            'nim_masked' => '250121***',
+            'role_label' => "Mahasiswa Unimal '25",
+        ])->assertOk()->assertJson(['status' => 'synced']);
+
+        $this->postJson('/api/users/sync', [
+            'email' => $userB,
+            'campus_short_name' => 'Unimal',
+            'campus_full_name' => 'Universitas Malikussaleh',
+            'angkatan' => '24',
+            'nim_masked' => '240121***',
+            'role_label' => "Mahasiswa Unimal '24",
+        ])->assertOk()->assertJson(['status' => 'synced']);
+
+        $this->getJson('/api/users?exclude_email=' . urlencode($userA))
+            ->assertOk()
+            ->assertJsonFragment(['email' => $userB])
+            ->assertJsonMissing(['email' => $userA]);
+
+        // User A uploads a menfess
+        $this->postJson('/api/menfess', [
+            'id' => 'menfess_user_a_1',
+            'user_email' => $userA,
+            'author_name' => 'Dikirim secara Anonim',
+            'author_handle' => 'Baru saja • [Base Talkie (-Ikie!)]',
+            'content' => 'Halo semua dari Andi!',
+            'tag' => '#Curhat',
+            'category' => 'Curhat',
+        ])->assertCreated();
+
+        // User A sees it as own post; User B sees it as another user's post
+        $this->getJson('/api/menfess?viewer_email=' . urlencode($userA))
+            ->assertOk()
+            ->assertJsonPath('data.0.id', 'menfess_user_a_1')
+            ->assertJsonPath('data.0.is_user_post', true);
+
+        $this->getJson('/api/menfess?viewer_email=' . urlencode($userB))
+            ->assertOk()
+            ->assertJsonPath('data.0.id', 'menfess_user_a_1')
+            ->assertJsonPath('data.0.is_user_post', false);
+
+        // User B comments on User A's post
+        $this->postJson('/api/menfess/menfess_user_a_1/comments', [
+            'id' => 'c_user_b_1',
+            'user_email' => $userB,
+            'author_name' => 'budi',
+            'text' => 'Komentar dari Budi!',
+        ])->assertCreated();
+
+        $this->getJson('/api/menfess/menfess_user_a_1?viewer_email=' . urlencode($userA))
+            ->assertOk()
+            ->assertJsonPath('data.comments.0.id', 'c_user_b_1')
+            ->assertJsonPath('data.comments.0.author_name', 'budi');
+
+        // User A starts an open chat room
+        $this->postJson('/api/chats', [
+            'id' => 'chat_multi_1',
+            'creator_email' => $userA,
+            'sender_email' => $userA,
+            'name' => 'Obrolan Kampus',
+            'tag' => 'Curhat',
+            'initial_message' => 'Halo dari User A!',
+            'initial_message_id' => 'msg_user_a_1',
+        ])->assertCreated();
+
+        // User B sees User A's message with is_me = false
+        $this->getJson('/api/chats?viewer_email=' . urlencode($userB))
+            ->assertOk()
+            ->assertJsonPath('data.0.id', 'chat_multi_1')
+            ->assertJsonPath('data.0.messages.0.is_me', false)
+            ->assertJsonPath('data.0.messages.0.text', 'Halo dari User A!');
+
+        // User B sends a reply
+        $this->postJson('/api/chats/chat_multi_1/messages', [
+            'id' => 'msg_user_b_1',
+            'sender_email' => $userB,
+            'is_me' => true,
+            'text' => 'Halo juga dari User B!',
+            'type' => 'text',
+        ])->assertCreated();
+
+        // User A fetches single room: sees msg 1 as is_me=true, msg 2 as is_me=false
+        $this->getJson('/api/chats/chat_multi_1?viewer_email=' . urlencode($userA))
+            ->assertOk()
+            ->assertJsonPath('data.messages.0.is_me', true)
+            ->assertJsonPath('data.messages.1.is_me', false)
+            ->assertJsonPath('data.messages.1.text', 'Halo juga dari User B!');
+    }
+
+    public function test_admin_dashboard_pages_and_moderation(): void
+    {
+        $this->get('/admin')->assertRedirect('/login');
+
+        $admin = User::where('email', 'admin@talkie.ac.id')->firstOrFail();
+
+        $this->postJson('/api/users/sync', [
+            'email' => 'contoh.250121021@unimal.ac.id',
+            'campus_short_name' => 'Unimal',
+            'campus_full_name' => 'Universitas Malikussaleh',
+            'angkatan' => '25',
+            'nim_masked' => '250121***',
+            'role_label' => "Mahasiswa Unimal '25",
+        ])->assertOk();
+
+        $this->postJson('/api/menfess', [
+            'id' => 'menfess_admin_check_1',
+            'user_email' => 'contoh.250121021@unimal.ac.id',
+            'author_name' => 'Dikirim secara Anonim',
+            'author_handle' => 'Baru saja • [Base Talkie (-Ikie!)]',
+            'content' => 'Postingan user nyata untuk moderasi admin',
+            'tag' => '#Curhat',
+            'category' => 'Curhat',
+        ])->assertCreated();
+
+        $this->postJson('/api/menfess/menfess_admin_check_1/comments', [
+            'id' => 'c_admin_check_1',
+            'user_email' => 'contoh.250121021@unimal.ac.id',
+            'author_name' => 'contoh',
+            'text' => 'Komentar user nyata',
+        ])->assertCreated();
+
+        $this->postJson('/api/chats', [
+            'id' => 'chat_admin_check_1',
+            'creator_email' => 'contoh.250121021@unimal.ac.id',
+            'name' => 'Ruang User Nyata',
+            'tag' => 'Curhat',
+            'initial_message' => 'Pesan user nyata',
+            'initial_message_id' => 'msg_admin_check_1',
+        ])->assertCreated();
+
+        $this->actingAs($admin)->get('/admin')->assertOk()->assertSee('Overview Database Talkie');
+        $this->actingAs($admin)->get('/admin/users')->assertOk()->assertSee('contoh.250121021@unimal.ac.id');
+        $this->actingAs($admin)->get('/admin/menfess')->assertOk()->assertSee('menfess_admin_check_1');
+        $this->actingAs($admin)->get('/admin/menfess/menfess_admin_check_1')->assertOk()->assertSee('c_admin_check_1');
+        $this->actingAs($admin)->get('/admin/chats')->assertOk()->assertSee('Ruang User Nyata');
+        $this->actingAs($admin)->get('/admin/chats/chat_admin_check_1')->assertOk();
+
+        $post = MenfessPost::findOrFail('menfess_admin_check_1');
+        $this->actingAs($admin)->patch("/admin/menfess/{$post->id}/status", [
+            'status' => 'flagged',
+        ])->assertRedirect();
+
+        $this->assertSame('flagged', $post->fresh()->status);
+
+        $talkieUser = TalkieUser::firstOrFail();
+        $this->actingAs($admin)->patch("/admin/users/{$talkieUser->id}/status", [
+            'status' => 'suspended',
+        ])->assertRedirect();
+
+        $this->assertSame('suspended', $talkieUser->fresh()->status);
+
+        $chat = ChatRoom::findOrFail('chat_admin_check_1');
+        $this->actingAs($admin)->post("/admin/chats/{$chat->id}/messages", [
+            'text' => 'Halo dari Admin Talkie',
+        ])->assertRedirect();
+
+        $this->assertDatabaseHas('chat_messages', [
+            'chat_room_id' => 'chat_admin_check_1',
+            'text' => 'Halo dari Admin Talkie',
+        ]);
+
+        // Admin edits user profile on Web Dashboard
+        $this->actingAs($admin)
+            ->get("/admin/users/{$talkieUser->id}/edit")
+            ->assertOk()
+            ->assertSee('Edit Akun Pengguna');
+
+        $this->actingAs($admin)
+            ->put("/admin/users/{$talkieUser->id}", [
+                'email' => 'contoh.250121021@unimal.ac.id',
+                'display_name' => 'Zaki Admin Edited',
+                'handle' => 'zaki_admin',
+                'bio' => 'Bio diubah oleh Admin',
+                'campus_short_name' => 'Unimal',
+                'campus_full_name' => 'Universitas Malikussaleh',
+                'angkatan' => '25',
+                'nim_masked' => '250121***',
+                'status' => 'active',
+            ])
+            ->assertRedirect(route('admin.users.index'));
+
+        $talkieUser->refresh();
+        $this->assertSame('Zaki Admin Edited', $talkieUser->display_name);
+        $this->assertSame('@zaki_admin', $talkieUser->handle);
+        $this->assertSame('Bio diubah oleh Admin', $talkieUser->bio);
+    }
+
+    public function test_api_user_profile_update_and_avatar_upload(): void
+    {
+        $email = 'zaki.250180163@mhs.unimal.ac.id';
+
+        $this->postJson('/api/users/sync', [
+            'email' => $email,
+            'campus_short_name' => 'Unimal',
+            'campus_full_name' => 'Universitas Malikussaleh',
+            'angkatan' => '25',
+            'nim_masked' => '250180***',
+            'role_label' => "Mahasiswa Unimal '25",
+        ])->assertOk();
+
+        // Update profile name, handle, bio
+        $this->postJson('/api/users/profile', [
+            'email' => $email,
+            'display_name' => 'Zaki Ardan',
+            'handle' => 'zaki_unimal',
+            'bio' => 'Mahasiswa Informatika Unimal',
+        ])->assertOk()
+            ->assertJsonPath('status', 'updated')
+            ->assertJsonPath('user.display_name', 'Zaki Ardan')
+            ->assertJsonPath('user.handle', '@zaki_unimal')
+            ->assertJsonPath('user.bio', 'Mahasiswa Informatika Unimal');
+
+        // Re-syncing on login should preserve custom profile fields
+        $this->postJson('/api/users/sync', [
+            'email' => $email,
+            'display_name' => 'DefaultName',
+            'handle' => '@default',
+        ])->assertOk()
+            ->assertJsonPath('user.display_name', 'Zaki Ardan')
+            ->assertJsonPath('user.handle', '@zaki_unimal');
+
+        // Upload avatar via base64 (1x1 PNG)
+        $tinyPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+        $avatarRes = $this->postJson('/api/users/avatar', [
+            'email' => $email,
+            'avatar_base64' => $tinyPngBase64,
+            'extension' => 'png',
+        ])->assertOk()
+            ->assertJsonPath('status', 'ok');
+
+        $avatarUrl = $avatarRes->json('avatar_url');
+        $this->assertNotEmpty($avatarUrl);
+        $savedPath = public_path(ltrim($avatarUrl, '/'));
+        $this->assertFileExists($savedPath);
+        @unlink($savedPath);
+
+        $this->getJson('/api/users/profile?email=' . urlencode($email))
+            ->assertOk()
+            ->assertJsonPath('user.display_name', 'Zaki Ardan')
+            ->assertJsonPath('user.avatar_url', $avatarUrl);
+    }
+}

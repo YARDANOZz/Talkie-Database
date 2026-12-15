@@ -1,0 +1,28 @@
+<?php
+
+use App\Http\Controllers\Api\TalkieApiController;
+use Illuminate\Support\Facades\Route;
+
+Route::get('/health', [TalkieApiController::class, 'health']);
+
+Route::get('/users', [TalkieApiController::class, 'getUsers']);
+Route::get('/users/profile', [TalkieApiController::class, 'getUserProfile']);
+Route::post('/users/sync', [TalkieApiController::class, 'syncUser']);
+Route::post('/users/profile', [TalkieApiController::class, 'updateUserProfile']);
+Route::post('/users/avatar', [TalkieApiController::class, 'uploadAvatar']);
+
+Route::get('/menfess', [TalkieApiController::class, 'getMenfess']);
+Route::get('/menfess/{id}', [TalkieApiController::class, 'showMenfess']);
+Route::post('/menfess', [TalkieApiController::class, 'storeMenfess']);
+Route::post('/menfess/{id}/like', [TalkieApiController::class, 'toggleLike']);
+Route::post('/menfess/{id}/repost', [TalkieApiController::class, 'toggleRepost']);
+Route::post('/menfess/{id}/save', [TalkieApiController::class, 'toggleSave']);
+Route::post('/menfess/{id}/comments', [TalkieApiController::class, 'storeComment']);
+
+Route::post('/comments/{id}/like', [TalkieApiController::class, 'toggleCommentLike']);
+
+Route::get('/chats', [TalkieApiController::class, 'getChats']);
+Route::get('/chats/{id}', [TalkieApiController::class, 'showChat']);
+Route::post('/chats', [TalkieApiController::class, 'storeChat']);
+Route::post('/chats/{id}/messages', [TalkieApiController::class, 'storeChatMessage']);
+Route::post('/chats/{id}/read', [TalkieApiController::class, 'markChatAsRead']);
