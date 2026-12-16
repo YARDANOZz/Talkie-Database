@@ -4,12 +4,16 @@ use App\Http\Controllers\Api\TalkieApiController;
 use Illuminate\Support\Facades\Route;
 
 Route::get('/health', [TalkieApiController::class, 'health']);
+Route::get('/avatars/{filename}', [TalkieApiController::class, 'serveAvatar']);
 
 Route::get('/users', [TalkieApiController::class, 'getUsers']);
+Route::get('/users/detail', [TalkieApiController::class, 'getUserDetail']);
 Route::get('/users/profile', [TalkieApiController::class, 'getUserProfile']);
 Route::post('/users/sync', [TalkieApiController::class, 'syncUser']);
 Route::post('/users/profile', [TalkieApiController::class, 'updateUserProfile']);
 Route::post('/users/avatar', [TalkieApiController::class, 'uploadAvatar']);
+Route::post('/users/follow', [TalkieApiController::class, 'toggleFollow']);
+Route::post('/users/greet', [TalkieApiController::class, 'greetUser']);
 
 Route::get('/menfess', [TalkieApiController::class, 'getMenfess']);
 Route::get('/menfess/{id}', [TalkieApiController::class, 'showMenfess']);

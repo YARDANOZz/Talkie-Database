@@ -102,11 +102,9 @@ class UserManagementController extends Controller
         $avatarUrl = $user->avatar_url;
 
         if ($request->boolean('remove_avatar') && $avatarUrl) {
-            if (str_starts_with($avatarUrl, '/uploads/avatars/')) {
-                $oldPath = public_path(ltrim($avatarUrl, '/'));
-                if (is_file($oldPath)) {
-                    @unlink($oldPath);
-                }
+            $oldPath = public_path('uploads/avatars/' . basename($avatarUrl));
+            if (is_file($oldPath)) {
+                @unlink($oldPath);
             }
             $avatarUrl = null;
         }
@@ -116,8 +114,8 @@ class UserManagementController extends Controller
             if (! is_dir($dir)) {
                 mkdir($dir, 0755, true);
             }
-            if ($avatarUrl && str_starts_with($avatarUrl, '/uploads/avatars/')) {
-                $oldPath = public_path(ltrim($avatarUrl, '/'));
+            if ($avatarUrl) {
+                $oldPath = public_path('uploads/avatars/' . basename($avatarUrl));
                 if (is_file($oldPath)) {
                     @unlink($oldPath);
                 }
@@ -126,7 +124,7 @@ class UserManagementController extends Controller
             $ext = strtolower($file->getClientOriginalExtension() ?: 'jpg');
             $filename = 'avatar_' . $user->id . '_' . time() . '.' . $ext;
             $file->move($dir, $filename);
-            $avatarUrl = '/uploads/avatars/' . $filename;
+            $avatarUrl = '/api/avatars/' . $filename;
         }
 
         $nimMasked = ! empty($validated['nim_masked'])
@@ -165,8 +163,8 @@ class UserManagementController extends Controller
 
     public function destroy(TalkieUser $user): RedirectResponse
     {
-        if ($user->avatar_url && str_starts_with($user->avatar_url, '/uploads/avatars/')) {
-            $oldPath = public_path(ltrim($user->avatar_url, '/'));
+        if ($user->avatar_url) {
+            $oldPath = public_path('uploads/avatars/' . basename($user->avatar_url));
             if (is_file($oldPath)) {
                 @unlink($oldPath);
             }

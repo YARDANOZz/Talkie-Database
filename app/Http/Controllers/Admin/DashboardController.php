@@ -3,8 +3,6 @@
 namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
-use App\Models\ChatMessage;
-use App\Models\ChatRoom;
 use App\Models\MenfessComment;
 use App\Models\MenfessPost;
 use App\Models\TalkieUser;
@@ -22,8 +20,6 @@ class DashboardController extends Controller
             'published_menfess' => MenfessPost::where('status', 'published')->count(),
             'flagged_menfess' => MenfessPost::where('status', '!=', 'published')->count(),
             'comments' => MenfessComment::count(),
-            'chat_rooms' => ChatRoom::count(),
-            'chat_messages' => ChatMessage::count(),
             'total_likes' => (int) MenfessPost::sum('likes_count'),
         ];
 

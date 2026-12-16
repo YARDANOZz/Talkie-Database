@@ -2,11 +2,11 @@
 
 @section('title', 'Overview')
 @section('header', 'Overview Database Talkie')
-@section('subheader', 'Ringkasan aktivitas pengguna kampus, menfess, komentar, dan obrolan anonim')
+@section('subheader', 'Ringkasan aktivitas pengguna kampus, menfess, dan komentar')
 
 @section('content')
     <!-- KPI Cards -->
-    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+    <div class="grid grid-cols-1 sm:grid-cols-3 gap-5">
         <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm">
             <div class="text-xs font-medium text-slate-500">Total Mahasiswa Kampus</div>
             <div class="mt-2 flex items-baseline justify-between">
@@ -28,14 +28,6 @@
             <div class="mt-2 flex items-baseline justify-between">
                 <span class="text-3xl font-bold text-slate-900">{{ $stats['comments'] }}</span>
                 <span class="text-xs px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 font-medium">{{ $stats['total_likes'] }} likes</span>
-            </div>
-        </div>
-
-        <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm">
-            <div class="text-xs font-medium text-slate-500">Ruang Obrolan Anonim</div>
-            <div class="mt-2 flex items-baseline justify-between">
-                <span class="text-3xl font-bold text-slate-900">{{ $stats['chat_rooms'] }}</span>
-                <span class="text-xs px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-medium">{{ $stats['chat_messages'] }} pesan</span>
             </div>
         </div>
     </div>

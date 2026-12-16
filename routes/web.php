@@ -1,7 +1,6 @@
 <?php
 
 use App\Http\Controllers\Admin\AdminAuthController;
-use App\Http\Controllers\Admin\ChatManagementController;
 use App\Http\Controllers\Admin\DashboardController;
 use App\Http\Controllers\Admin\MenfessManagementController;
 use App\Http\Controllers\Admin\UserManagementController;
@@ -30,10 +29,4 @@ Route::middleware('auth')->prefix('admin')->name('admin.')->group(function () {
     Route::patch('/menfess/{menfess}/toggle-comments', [MenfessManagementController::class, 'toggleComments'])->name('menfess.toggle-comments');
     Route::delete('/menfess/{menfess}', [MenfessManagementController::class, 'destroy'])->name('menfess.destroy');
     Route::delete('/comments/{comment}', [MenfessManagementController::class, 'destroyComment'])->name('comments.destroy');
-
-    Route::get('/chats', [ChatManagementController::class, 'index'])->name('chats.index');
-    Route::get('/chats/{chat}', [ChatManagementController::class, 'show'])->name('chats.show');
-    Route::post('/chats/{chat}/messages', [ChatManagementController::class, 'sendMessage'])->name('chats.send');
-    Route::delete('/chats/{chat}', [ChatManagementController::class, 'destroy'])->name('chats.destroy');
-    Route::delete('/chat-messages/{message}', [ChatManagementController::class, 'destroyMessage'])->name('chats.message.destroy');
 });

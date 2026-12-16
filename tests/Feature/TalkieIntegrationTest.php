@@ -275,13 +275,127 @@ class TalkieIntegrationTest extends TestCase
 
         $avatarUrl = $avatarRes->json('avatar_url');
         $this->assertNotEmpty($avatarUrl);
-        $savedPath = public_path(ltrim($avatarUrl, '/'));
+        $this->assertStringStartsWith('/api/avatars/', $avatarUrl);
+        $savedPath = public_path('uploads/avatars/' . basename($avatarUrl));
         $this->assertFileExists($savedPath);
-        @unlink($savedPath);
+
+        $this->get($avatarUrl)->assertOk();
 
         $this->getJson('/api/users/profile?email=' . urlencode($email))
             ->assertOk()
             ->assertJsonPath('user.display_name', 'Zaki Ardan')
             ->assertJsonPath('user.avatar_url', $avatarUrl);
+
+        @unlink($savedPath);
+    }
+
+    public function test_api_tiktok_style_follow_friend_profile_and_greet(): void
+    {
+        $userA = 'zaki.250180163@mhs.unimal.ac.id';
+        $userB = 'nadia.240631019@ui.ac.id';
+
+        $this->postJson('/api/users/sync', [
+            'email' => $userA,
+            'display_name' => 'Zaki',
+            'handle' => '@zaki',
+            'campus_short_name' => 'Unimal',
+        ])->assertOk();
+
+        $this->postJson('/api/users/sync', [
+            'email' => $userB,
+            'display_name' => 'Nadia',
+            'handle' => '@nadia',
+            'campus_short_name' => 'UI',
+        ])->assertOk();
+
+        // User B uploads an avatar and creates a public menfess
+        $tinyPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+        $avatarRes = $this->postJson('/api/users/avatar', [
+            'email' => $userB,
+            'avatar_base64' => $tinyPngBase64,
+            'extension' => 'png',
+        ])->assertOk();
+        $avatarUrlB = $avatarRes->json('avatar_url');
+
+        $this->postJson('/api/menfess', [
+            'id' => 'menfess_public_b',
+            'user_email' => $userB,
+            'author_name' => 'Dikirim publik (@nadia)',
+            'author_handle' => 'Baru saja • [Base Talkie]',
+            'content' => 'Postingan publik dari Nadia!',
+            'tag' => '#Kampus',
+            'is_anonymous' => false,
+        ])->assertCreated();
+
+        // User A sees Nadia's avatar on her public post
+        $this->getJson('/api/menfess?viewer_email=' . urlencode($userA))
+            ->assertOk()
+            ->assertJsonPath('data.0.author_avatar_url', $avatarUrlB);
+
+        // User A follows User B -> following
+        $this->postJson('/api/users/follow', [
+            'follower_email' => $userA,
+            'target_email' => $userB,
+        ])->assertOk()
+            ->assertJsonPath('is_following', true)
+            ->assertJsonPath('is_friend', false)
+            ->assertJsonPath('follow_status', 'following');
+
+        // User B sees follow_status = 'follow_back' when inspecting User A
+        $this->getJson('/api/users/detail?email=' . urlencode($userA) . '&viewer_email=' . urlencode($userB))
+            ->assertOk()
+            ->assertJsonPath('user.follow_status', 'follow_back')
+            ->assertJsonPath('user.followers_count', 0)
+            ->assertJsonPath('user.following_count', 1);
+
+        // User B follows User A back -> mutual friends ('friends')
+        $this->postJson('/api/users/follow', [
+            'follower_email' => $userB,
+            'target_email' => $userA,
+        ])->assertOk()
+            ->assertJsonPath('is_following', true)
+            ->assertJsonPath('is_follower', true)
+            ->assertJsonPath('is_friend', true)
+            ->assertJsonPath('follow_status', 'friends');
+
+        // User A greets User B via /api/users/greet (TikTok-style wave)
+        $greetRes = $this->postJson('/api/users/greet', [
+            'sender_email' => $userA,
+            'recipient_email' => $userB,
+            'message' => '👋 Hai Nadia! Salam kenal!',
+        ])->assertOk()
+            ->assertJsonPath('status', 'ok')
+            ->assertJsonPath('data.peer_email', $userB)
+            ->assertJsonPath('data.avatar_url', $avatarUrlB)
+            ->assertJsonPath('data.is_teman', true)
+            ->assertJsonPath('data.messages.0.text', '👋 Hai Nadia! Salam kenal!');
+
+        $roomId = $greetRes->json('data.id');
+        $this->assertNotEmpty($roomId);
+
+        // User B sees the greeting in /api/chats
+        $this->getJson('/api/chats?viewer_email=' . urlencode($userB))
+            ->assertOk()
+            ->assertJsonPath('data.0.id', $roomId)
+            ->assertJsonPath('data.0.messages.0.is_me', false)
+            ->assertJsonPath('data.0.messages.0.text', '👋 Hai Nadia! Salam kenal!');
+
+        // Starting a "new chat" with Nadia (even by display name only) reuses the same room & preserves old messages
+        $reusedRes = $this->postJson('/api/chats', [
+            'id' => 'chat_duplicate_attempt',
+            'creator_email' => $userA,
+            'name' => 'Nadia',
+            'tag' => 'Teman',
+            'initial_message' => 'Pesan lanjutan lewat Pesan Baru',
+            'initial_message_id' => 'msg_followup_1',
+        ])->assertOk()
+            ->assertJsonPath('status', 'reused')
+            ->assertJsonPath('id', $roomId);
+
+        $this->assertCount(2, $reusedRes->json('data.messages'));
+        $this->assertSame('👋 Hai Nadia! Salam kenal!', $reusedRes->json('data.messages.0.text'));
+        $this->assertSame('Pesan lanjutan lewat Pesan Baru', $reusedRes->json('data.messages.1.text'));
+
+        @unlink(public_path('uploads/avatars/' . basename($avatarUrlB)));
     }
 }
