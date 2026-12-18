@@ -14,6 +14,11 @@ Route::post('/users/profile', [TalkieApiController::class, 'updateUserProfile'])
 Route::post('/users/avatar', [TalkieApiController::class, 'uploadAvatar']);
 Route::post('/users/follow', [TalkieApiController::class, 'toggleFollow']);
 Route::post('/users/greet', [TalkieApiController::class, 'greetUser']);
+Route::post('/users/fcm-token', [TalkieApiController::class, 'registerFcmToken']);
+
+Route::get('/notifications', [TalkieApiController::class, 'getNotifications']);
+Route::post('/notifications/read-all', [TalkieApiController::class, 'markAllNotificationsRead']);
+Route::post('/notifications/{id}/read', [TalkieApiController::class, 'markNotificationRead']);
 
 Route::get('/menfess', [TalkieApiController::class, 'getMenfess']);
 Route::get('/menfess/{id}', [TalkieApiController::class, 'showMenfess']);

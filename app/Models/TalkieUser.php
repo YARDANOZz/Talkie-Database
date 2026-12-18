@@ -14,6 +14,8 @@ class TalkieUser extends Model
         'display_name',
         'bio',
         'avatar_url',
+        'fcm_token',
+        'fcm_platform',
         'campus_short_name',
         'campus_full_name',
         'angkatan',

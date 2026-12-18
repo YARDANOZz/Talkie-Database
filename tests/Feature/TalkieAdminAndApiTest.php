@@ -76,6 +76,9 @@ class TalkieAdminAndApiTest extends TestCase
         $admin = User::where('email', 'admin@talkie.ac.id')->firstOrFail();
 
         $this->get('/admin')->assertRedirect('/login');
+        $this->get('/login')
+            ->assertOk()
+            ->assertDontSee('admin@talkie.ac.id');
 
         $this->actingAs($admin)
             ->get('/admin')
@@ -94,7 +97,6 @@ class TalkieAdminAndApiTest extends TestCase
 
         $this->actingAs($admin)
             ->get('/admin/chats')
-            ->assertOk()
-            ->assertSee('Manajemen Obrolan Anonim');
+            ->assertNotFound();
     }
 }

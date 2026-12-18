@@ -2,7 +2,6 @@
 
 namespace Tests\Feature;
 
-use App\Models\ChatRoom;
 use App\Models\MenfessPost;
 use App\Models\TalkieUser;
 use App\Models\User;
@@ -177,8 +176,8 @@ class TalkieIntegrationTest extends TestCase
         $this->actingAs($admin)->get('/admin/users')->assertOk()->assertSee('contoh.250121021@unimal.ac.id');
         $this->actingAs($admin)->get('/admin/menfess')->assertOk()->assertSee('menfess_admin_check_1');
         $this->actingAs($admin)->get('/admin/menfess/menfess_admin_check_1')->assertOk()->assertSee('c_admin_check_1');
-        $this->actingAs($admin)->get('/admin/chats')->assertOk()->assertSee('Ruang User Nyata');
-        $this->actingAs($admin)->get('/admin/chats/chat_admin_check_1')->assertOk();
+        $this->actingAs($admin)->get('/admin/chats')->assertNotFound();
+        $this->actingAs($admin)->get('/admin/chats/chat_admin_check_1')->assertNotFound();
 
         $post = MenfessPost::findOrFail('menfess_admin_check_1');
         $this->actingAs($admin)->patch("/admin/menfess/{$post->id}/status", [
@@ -193,16 +192,6 @@ class TalkieIntegrationTest extends TestCase
         ])->assertRedirect();
 
         $this->assertSame('suspended', $talkieUser->fresh()->status);
-
-        $chat = ChatRoom::findOrFail('chat_admin_check_1');
-        $this->actingAs($admin)->post("/admin/chats/{$chat->id}/messages", [
-            'text' => 'Halo dari Admin Talkie',
-        ])->assertRedirect();
-
-        $this->assertDatabaseHas('chat_messages', [
-            'chat_room_id' => 'chat_admin_check_1',
-            'text' => 'Halo dari Admin Talkie',
-        ]);
 
         // Admin edits user profile on Web Dashboard
         $this->actingAs($admin)
@@ -397,5 +386,103 @@ class TalkieIntegrationTest extends TestCase
         $this->assertSame('Pesan lanjutan lewat Pesan Baru', $reusedRes->json('data.messages.1.text'));
 
         @unlink(public_path('uploads/avatars/' . basename($avatarUrlB)));
+    }
+
+    public function test_api_social_notifications_and_fcm_token(): void
+    {
+        $userA = 'zaki.250180163@mhs.unimal.ac.id';
+        $userB = 'nadia.240631019@ui.ac.id';
+
+        $this->postJson('/api/users/sync', [
+            'email' => $userA,
+            'display_name' => 'Zaki',
+            'handle' => '@zaki',
+        ])->assertOk();
+
+        $this->postJson('/api/users/sync', [
+            'email' => $userB,
+            'display_name' => 'Nadia',
+            'handle' => '@nadia',
+        ])->assertOk();
+
+        // Register FCM token for User A
+        $this->postJson('/api/users/fcm-token', [
+            'email' => $userA,
+            'fcm_token' => 'fake_fcm_device_token_abc',
+            'platform' => 'android',
+        ])->assertOk()->assertJsonPath('status', 'ok');
+
+        // 1. Follow & Follow Back notifications
+        $this->postJson('/api/users/follow', [
+            'follower_email' => $userB,
+            'target_email' => $userA,
+        ])->assertOk();
+
+        $this->postJson('/api/users/follow', [
+            'follower_email' => $userA,
+            'target_email' => $userB,
+        ])->assertOk();
+
+        // User B receives follow_back notification; User A receives follow notification
+        $this->getJson('/api/notifications?viewer_email=' . urlencode($userA))
+            ->assertOk()
+            ->assertJsonFragment(['type' => 'follow', 'actor_email' => $userB]);
+
+        $this->getJson('/api/notifications?viewer_email=' . urlencode($userB))
+            ->assertOk()
+            ->assertJsonFragment(['type' => 'follow_back', 'actor_email' => $userA]);
+
+        // 2. Friend posts a new public menfess -> mutual friend receives friend_post notification
+        $this->postJson('/api/menfess', [
+            'id' => 'menfess_friend_notif_1',
+            'user_email' => $userB,
+            'author_name' => 'Dikirim publik (@nadia)',
+            'author_handle' => 'Baru saja • [Base Talkie]',
+            'content' => 'Postingan baru untuk notifikasi teman!',
+            'tag' => '#Info',
+            'is_anonymous' => false,
+        ])->assertCreated();
+
+        $this->getJson('/api/notifications?viewer_email=' . urlencode($userA))
+            ->assertOk()
+            ->assertJsonFragment(['type' => 'friend_post', 'related_post_id' => 'menfess_friend_notif_1']);
+
+        // 3. Like & Comment notifications
+        $this->postJson('/api/menfess/menfess_friend_notif_1/like', [
+            'is_liked' => true,
+            'likes_count' => 1,
+            'liker_email' => $userA,
+        ])->assertOk();
+
+        $this->postJson('/api/menfess/menfess_friend_notif_1/comments', [
+            'id' => 'c_notif_1',
+            'user_email' => $userA,
+            'author_name' => 'Zaki',
+            'text' => 'Mantap banget!',
+        ])->assertCreated();
+
+        $this->getJson('/api/notifications?viewer_email=' . urlencode($userB))
+            ->assertOk()
+            ->assertJsonFragment(['type' => 'like', 'actor_email' => $userA])
+            ->assertJsonFragment(['type' => 'comment', 'actor_email' => $userA]);
+
+        // 4. Incoming message notification
+        $this->postJson('/api/users/greet', [
+            'sender_email' => $userB,
+            'recipient_email' => $userA,
+            'message' => 'Hai Zaki, ada info tugas!',
+        ])->assertOk();
+
+        $notifResA = $this->getJson('/api/notifications?viewer_email=' . urlencode($userA))
+            ->assertOk()
+            ->assertJsonFragment(['type' => 'message', 'actor_email' => $userB]);
+
+        $firstNotifId = $notifResA->json('data.0.id');
+        $this->postJson("/api/notifications/{$firstNotifId}/read")->assertOk();
+        $this->postJson('/api/notifications/read-all', ['viewer_email' => $userA])->assertOk();
+
+        $this->getJson('/api/notifications?viewer_email=' . urlencode($userA))
+            ->assertOk()
+            ->assertJsonPath('unread_count', 0);
     }
 }
