@@ -3,9 +3,11 @@
 namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
+use App\Models\User;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\View\View;
 
 class AdminAuthController extends Controller
@@ -25,6 +27,17 @@ class AdminAuthController extends Controller
             'email' => ['required', 'email'],
             'password' => ['required', 'string'],
         ]);
+
+        $credentials['email'] = strtolower(trim($credentials['email']));
+
+        // Fallback otomatis jika hosting baru belum menjalankan db:seed
+        if (User::query()->count() === 0) {
+            User::create([
+                'name' => 'Admin Talkie',
+                'email' => 'admin@talkie.ac.id',
+                'password' => Hash::make('password'),
+            ]);
+        }
 
         if (Auth::attempt($credentials, $request->boolean('remember'))) {
             $request->session()->regenerate();

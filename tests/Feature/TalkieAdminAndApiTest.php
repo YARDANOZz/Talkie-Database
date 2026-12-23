@@ -99,4 +99,20 @@ class TalkieAdminAndApiTest extends TestCase
             ->get('/admin/chats')
             ->assertNotFound();
     }
+
+    public function test_admin_login_succeeds_even_when_users_table_was_empty(): void
+    {
+        User::query()->delete();
+
+        $response = $this->post('/login', [
+            'email' => 'ADMIN@TALKIE.AC.ID ',
+            'password' => 'password',
+        ]);
+
+        $response->assertRedirect(route('admin.dashboard'));
+        $this->assertAuthenticated();
+        $this->assertDatabaseHas('users', [
+            'email' => 'admin@talkie.ac.id',
+        ]);
+    }
 }
