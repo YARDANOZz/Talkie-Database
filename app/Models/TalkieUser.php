@@ -25,6 +25,12 @@ class TalkieUser extends Model
         'last_seen_at',
     ];
 
+    protected $hidden = [
+        'firebase_uid',
+        'fcm_token',
+        'fcm_platform',
+    ];
+
     protected function casts(): array
     {
         return [

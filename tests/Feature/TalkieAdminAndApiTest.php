@@ -29,6 +29,8 @@ class TalkieAdminAndApiTest extends TestCase
 
     public function test_api_can_sync_user_and_manage_menfess_and_chats(): void
     {
+        $this->withFirebaseToken('firebase-budi-1', 'budi.250121099@unimal.ac.id');
+
         $this->postJson('/api/users/sync', [
             'email' => 'budi.250121099@unimal.ac.id',
             'campus_short_name' => 'Unimal',

@@ -63,19 +63,35 @@ class FcmNotificationService
         array $data = []
     ): bool {
         $projectId = (string) config('services.firebase.project_id', 'talkie-9fdb2');
+        $rawCredentialsJson = (string) config('services.firebase.credentials_json', '');
         $credentialsPath = (string) config('services.firebase.credentials', '');
 
-        if ($credentialsPath === '' || ! is_file($credentialsPath)) {
-            $fallback = storage_path('app/firebase-credentials.json');
-            if (is_file($fallback)) {
-                $credentialsPath = $fallback;
-            } else {
-                return false;
+        $credentialsData = null;
+        if (trim($rawCredentialsJson) !== '') {
+            $decoded = json_decode($rawCredentialsJson, true);
+            if (is_array($decoded)) {
+                $credentialsData = $decoded;
             }
         }
 
+        if ($credentialsData === null) {
+            if ($credentialsPath === '' || ! is_file($credentialsPath)) {
+                $fallback = storage_path('app/firebase-credentials.json');
+                if (is_file($fallback)) {
+                    $credentialsPath = $fallback;
+                } else {
+                    return false;
+                }
+            }
+            $decoded = json_decode((string) file_get_contents($credentialsPath), true);
+            if (! is_array($decoded)) {
+                return false;
+            }
+            $credentialsData = $decoded;
+        }
+
         try {
-            $accessToken = $this->getAccessToken($credentialsPath);
+            $accessToken = $this->getAccessToken($credentialsData);
             if (! $accessToken) {
                 return false;
             }
@@ -115,11 +131,10 @@ class FcmNotificationService
         }
     }
 
-    private function getAccessToken(string $credentialsPath): ?string
+    private function getAccessToken(array $json): ?string
     {
-        return Cache::remember('fcm_oauth_access_token', 3000, function () use ($credentialsPath) {
-            $json = json_decode((string) file_get_contents($credentialsPath), true);
-            if (! is_array($json) || empty($json['client_email']) || empty($json['private_key'])) {
+        return Cache::remember('fcm_oauth_access_token', 3000, function () use ($json) {
+            if (empty($json['client_email']) || empty($json['private_key'])) {
                 return null;
             }
 

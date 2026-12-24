@@ -13,6 +13,7 @@ use App\Models\UserNotification;
 use App\Services\FcmNotificationService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
 
 class TalkieApiController extends Controller
@@ -262,8 +263,6 @@ class TalkieApiController extends Controller
     public function syncUser(Request $request): JsonResponse
     {
         $validated = $request->validate([
-            'email' => ['required', 'email'],
-            'firebase_uid' => ['nullable', 'string', 'max:191'],
             'handle' => ['nullable', 'string', 'max:100'],
             'display_name' => ['nullable', 'string', 'max:150'],
             'bio' => ['nullable', 'string', 'max:255'],
@@ -275,14 +274,36 @@ class TalkieApiController extends Controller
             'role_label' => ['nullable', 'string', 'max:150'],
         ]);
 
-        $email = strtolower(trim($validated['email']));
+        $firebaseUid = $this->authenticatedFirebaseUid($request);
+        $tokenEmail = $request->attributes->get('firebase_email');
+        $tokenEmail = is_string($tokenEmail) ? strtolower(trim($tokenEmail)) : '';
+
         $shortName = $validated['campus_short_name'] ?? 'Unimal';
         $angkatan = $validated['angkatan'] ?? '25';
 
-        $existing = TalkieUser::where('email', $email)->first();
+        $existing = TalkieUser::where('firebase_uid', $firebaseUid)->first();
+
+        if (! $existing) {
+            if ($tokenEmail === '' || ! filter_var($tokenEmail, FILTER_VALIDATE_EMAIL)) {
+                return response()->json([
+                    'message' => 'Email pengguna tidak tersedia pada token Firebase.',
+                ], 422);
+            }
+
+            $existing = TalkieUser::where('email', $tokenEmail)->first();
+            if ($existing) {
+                $boundUid = trim((string) $existing->firebase_uid);
+                if ($boundUid !== '' && $boundUid !== $firebaseUid) {
+                    return response()->json([
+                        'message' => 'Email sudah terhubung dengan akun Firebase lain.',
+                    ], 409);
+                }
+            }
+        }
+
         if ($existing) {
             $existing->update([
-                'firebase_uid' => $validated['firebase_uid'] ?? $existing->firebase_uid,
+                'firebase_uid' => $firebaseUid,
                 'handle' => $existing->handle ?: ($validated['handle'] ?? null),
                 'display_name' => $existing->display_name ?: ($validated['display_name'] ?? null),
                 'bio' => $existing->bio ?: ($validated['bio'] ?? null),
@@ -297,8 +318,8 @@ class TalkieApiController extends Controller
             $user = $existing->fresh();
         } else {
             $user = TalkieUser::create([
-                'email' => $email,
-                'firebase_uid' => $validated['firebase_uid'] ?? null,
+                'email' => $tokenEmail,
+                'firebase_uid' => $firebaseUid,
                 'handle' => $validated['handle'] ?? null,
                 'display_name' => $validated['display_name'] ?? null,
                 'bio' => $validated['bio'] ?? null,
@@ -312,6 +333,7 @@ class TalkieApiController extends Controller
             ]);
         }
 
+        $email = strtolower((string) $user->email);
         $counts = $this->getFollowCounts($email);
 
         return response()->json([
@@ -605,6 +627,7 @@ class TalkieApiController extends Controller
             return response()->json(['message' => 'Menfess not found'], 404);
         }
 
+        $oldLikesCount = (int) $post->likes_count;
         $wasLiked = (bool) $post->is_liked;
 
         if ($request->has('is_liked') && $request->has('likes_count')) {
@@ -616,19 +639,28 @@ class TalkieApiController extends Controller
         }
         $post->save();
 
+        $didLike = $request->has('is_liked')
+            ? ($request->boolean('is_liked') && ($post->likes_count > $oldLikesCount || ! $wasLiked))
+            : ($post->is_liked && ! $wasLiked);
+
         $likerEmail = strtolower(trim((string) $request->input('liker_email', '')));
         $ownerEmail = strtolower((string) ($post->user_email ?? ''));
-        if ($post->is_liked && ! $wasLiked && $likerEmail !== '' && $ownerEmail !== '' && $likerEmail !== $ownerEmail) {
+        if ($didLike && $likerEmail !== '' && $ownerEmail !== '' && $likerEmail !== $ownerEmail) {
             $liker = TalkieUser::where('email', $likerEmail)->first();
             $likerName = $liker?->display_name ?: explode('@', $likerEmail)[0];
             $preview = mb_strimwidth($post->content, 0, 70, '...');
+            $isConfess = strtolower((string) $post->category) === 'confess' || $post->is_anonymous;
+            $likeTitle = $isConfess
+                ? "{$likerName} menyukai postingan confess kamu"
+                : "{$likerName} menyukai postinganmu";
+
             app(FcmNotificationService::class)->notifyUser(
                 recipientEmail: $ownerEmail,
                 actorEmail: $likerEmail,
                 actorName: $likerName,
                 actorAvatarUrl: $liker?->avatar_url,
                 type: 'like',
-                title: "{$likerName} menyukai postinganmu",
+                title: $likeTitle,
                 body: "\"{$preview}\"",
                 relatedPostId: $post->id,
             );
@@ -719,20 +751,48 @@ class TalkieApiController extends Controller
         }
 
         $ownerEmail = strtolower((string) ($post->user_email ?? ''));
-        if ($userEmail !== null && $ownerEmail !== '' && $userEmail !== $ownerEmail) {
+        if ($userEmail !== null) {
             $commenter = TalkieUser::where('email', $userEmail)->first();
             $commenterName = $commenter?->display_name ?: $comment->author_name;
             $preview = mb_strimwidth((string) $comment->text, 0, 80, '...');
-            app(FcmNotificationService::class)->notifyUser(
-                recipientEmail: $ownerEmail,
-                actorEmail: $userEmail,
-                actorName: $commenterName,
-                actorAvatarUrl: $commenter?->avatar_url,
-                type: 'comment',
-                title: "{$commenterName} mengomentari menfess kamu",
-                body: $preview !== '' ? "\"{$preview}\"" : 'Mengirim foto pada komentar.',
-                relatedPostId: $post->id,
-            );
+            $bodyText = $preview !== '' ? "\"{$preview}\"" : 'Mengirim foto pada komentar.';
+            $fcm = app(FcmNotificationService::class);
+            $notifiedParentEmail = null;
+
+            // 1. Jika ini balasan komentar, kirim notifikasi ke pemilik komentar induk
+            if (! empty($comment->parent_id)) {
+                $parentComment = MenfessComment::find($comment->parent_id);
+                $parentEmail = strtolower((string) ($parentComment?->user_email ?? ''));
+                if ($parentEmail !== '' && $parentEmail !== $userEmail) {
+                    $notifiedParentEmail = $parentEmail;
+                    $fcm->notifyUser(
+                        recipientEmail: $parentEmail,
+                        actorEmail: $userEmail,
+                        actorName: $commenterName,
+                        actorAvatarUrl: $commenter?->avatar_url,
+                        type: 'comment_reply',
+                        title: "{$commenterName} membalas komentarmu",
+                        body: $bodyText,
+                        relatedPostId: $post->id,
+                    );
+                }
+            }
+
+            // 2. Kirim notifikasi ke pemilik postingan (jika berbeda dengan pengomentar & penerima reply)
+            if ($ownerEmail !== '' && $ownerEmail !== $userEmail && $ownerEmail !== $notifiedParentEmail) {
+                $fcm->notifyUser(
+                    recipientEmail: $ownerEmail,
+                    actorEmail: $userEmail,
+                    actorName: $commenterName,
+                    actorAvatarUrl: $commenter?->avatar_url,
+                    type: 'comment',
+                    title: ! empty($comment->parent_id)
+                        ? "{$commenterName} membalas komentar di postinganmu"
+                        : "{$commenterName} mengomentari menfess kamu",
+                    body: $bodyText,
+                    relatedPostId: $post->id,
+                );
+            }
         }
 
         return response()->json([
@@ -1159,34 +1219,63 @@ class TalkieApiController extends Controller
     public function registerFcmToken(Request $request): JsonResponse
     {
         $validated = $request->validate([
-            'email' => ['required', 'email'],
             'fcm_token' => ['required', 'string', 'max:512'],
             'platform' => ['nullable', 'string', 'max:30'],
         ]);
 
-        $email = strtolower(trim($validated['email']));
-        $user = TalkieUser::where('email', $email)->first();
+        $user = $this->authenticatedUser($request);
         if (! $user) {
             return response()->json(['message' => 'User not found'], 404);
         }
 
-        $user->update([
-            'fcm_token' => $validated['fcm_token'],
-            'fcm_platform' => $validated['platform'] ?? 'unknown',
-            'last_seen_at' => now(),
-        ]);
+        $token = trim($validated['fcm_token']);
+        $platform = $validated['platform'] ?? 'unknown';
+
+        DB::transaction(function () use ($user, $token, $platform) {
+            TalkieUser::where('fcm_token', $token)
+                ->whereKeyNot($user->getKey())
+                ->update([
+                    'fcm_token' => null,
+                    'fcm_platform' => null,
+                ]);
+
+            $user->update([
+                'fcm_token' => $token,
+                'fcm_platform' => $platform,
+                'last_seen_at' => now(),
+            ]);
+        });
+
+        return response()->json(['status' => 'ok']);
+    }
+
+    public function releaseFcmToken(Request $request): JsonResponse
+    {
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'User not found'], 404);
+        }
+
+        if ($user->fcm_token !== null || $user->fcm_platform !== null) {
+            $user->update([
+                'fcm_token' => null,
+                'fcm_platform' => null,
+            ]);
+        }
 
         return response()->json(['status' => 'ok']);
     }
 
     public function getNotifications(Request $request): JsonResponse
     {
-        $viewerEmail = strtolower(trim((string) $request->query('viewer_email', '')));
-        if ($viewerEmail === '') {
-            return response()->json(['data' => [], 'unread_count' => 0]);
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'User not found'], 404);
         }
 
-        $items = UserNotification::where('recipient_email', $viewerEmail)
+        $userEmail = strtolower(trim((string) $user->email));
+
+        $items = UserNotification::where('recipient_email', $userEmail)
             ->orderByDesc('created_at')
             ->limit(60)
             ->get()
@@ -1206,7 +1295,7 @@ class TalkieApiController extends Controller
                 'time_ago' => $n->created_at ? $n->created_at->diffForHumans() : 'Baru saja',
             ]);
 
-        $unreadCount = UserNotification::where('recipient_email', $viewerEmail)
+        $unreadCount = UserNotification::where('recipient_email', $userEmail)
             ->where('is_read', false)
             ->count();
 
@@ -1216,12 +1305,22 @@ class TalkieApiController extends Controller
         ]);
     }
 
-    public function markNotificationRead(int $id): JsonResponse
+    public function markNotificationRead(Request $request, int $id): JsonResponse
     {
-        $notif = UserNotification::find($id);
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'User not found'], 404);
+        }
+
+        $userEmail = strtolower(trim((string) $user->email));
+        $notif = UserNotification::where('id', $id)
+            ->where('recipient_email', $userEmail)
+            ->first();
+
         if (! $notif) {
             return response()->json(['message' => 'Notification not found'], 404);
         }
+
         $notif->is_read = true;
         $notif->save();
 
@@ -1230,16 +1329,32 @@ class TalkieApiController extends Controller
 
     public function markAllNotificationsRead(Request $request): JsonResponse
     {
-        $validated = $request->validate([
-            'viewer_email' => ['required', 'email'],
-        ]);
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'User not found'], 404);
+        }
 
-        $viewerEmail = strtolower(trim($validated['viewer_email']));
-        UserNotification::where('recipient_email', $viewerEmail)
+        $userEmail = strtolower(trim((string) $user->email));
+        UserNotification::where('recipient_email', $userEmail)
             ->where('is_read', false)
             ->update(['is_read' => true]);
 
         return response()->json(['status' => 'ok']);
+    }
+
+    private function authenticatedFirebaseUid(Request $request): string
+    {
+        return trim((string) $request->attributes->get('firebase_uid', ''));
+    }
+
+    private function authenticatedUser(Request $request): ?TalkieUser
+    {
+        $uid = $this->authenticatedFirebaseUid($request);
+        if ($uid === '') {
+            return null;
+        }
+
+        return TalkieUser::where('firebase_uid', $uid)->first();
     }
 
     private function resolveFollowStatus(bool $isFollowing, bool $isFollower): string

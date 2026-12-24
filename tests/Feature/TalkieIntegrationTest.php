@@ -38,6 +38,7 @@ class TalkieIntegrationTest extends TestCase
         $userA = 'andi.250121099@unimal.ac.id';
         $userB = 'budi.240121011@unimal.ac.id';
 
+        $this->withFirebaseToken('firebase-andi-1', $userA);
         $this->postJson('/api/users/sync', [
             'email' => $userA,
             'campus_short_name' => 'Unimal',
@@ -47,6 +48,7 @@ class TalkieIntegrationTest extends TestCase
             'role_label' => "Mahasiswa Unimal '25",
         ])->assertOk()->assertJson(['status' => 'synced']);
 
+        $this->withFirebaseToken('firebase-budi-1', $userB);
         $this->postJson('/api/users/sync', [
             'email' => $userB,
             'campus_short_name' => 'Unimal',
@@ -137,6 +139,7 @@ class TalkieIntegrationTest extends TestCase
 
         $admin = User::where('email', 'admin@talkie.ac.id')->firstOrFail();
 
+        $this->withFirebaseToken('firebase-contoh-1', 'contoh.250121021@unimal.ac.id');
         $this->postJson('/api/users/sync', [
             'email' => 'contoh.250121021@unimal.ac.id',
             'campus_short_name' => 'Unimal',
@@ -223,6 +226,7 @@ class TalkieIntegrationTest extends TestCase
     {
         $email = 'zaki.250180163@mhs.unimal.ac.id';
 
+        $this->withFirebaseToken('firebase-zaki-1', $email);
         $this->postJson('/api/users/sync', [
             'email' => $email,
             'campus_short_name' => 'Unimal',
@@ -283,6 +287,7 @@ class TalkieIntegrationTest extends TestCase
         $userA = 'zaki.250180163@mhs.unimal.ac.id';
         $userB = 'nadia.240631019@ui.ac.id';
 
+        $this->withFirebaseToken('firebase-zaki-2', $userA);
         $this->postJson('/api/users/sync', [
             'email' => $userA,
             'display_name' => 'Zaki',
@@ -290,6 +295,7 @@ class TalkieIntegrationTest extends TestCase
             'campus_short_name' => 'Unimal',
         ])->assertOk();
 
+        $this->withFirebaseToken('firebase-nadia-2', $userB);
         $this->postJson('/api/users/sync', [
             'email' => $userB,
             'display_name' => 'Nadia',
@@ -392,22 +398,26 @@ class TalkieIntegrationTest extends TestCase
     {
         $userA = 'zaki.250180163@mhs.unimal.ac.id';
         $userB = 'nadia.240631019@ui.ac.id';
+        $uidA = 'firebase-zaki-notif';
+        $uidB = 'firebase-nadia-notif';
 
+        $this->withFirebaseToken($uidA, $userA);
         $this->postJson('/api/users/sync', [
             'email' => $userA,
             'display_name' => 'Zaki',
             'handle' => '@zaki',
         ])->assertOk();
 
+        $this->withFirebaseToken($uidB, $userB);
         $this->postJson('/api/users/sync', [
             'email' => $userB,
             'display_name' => 'Nadia',
             'handle' => '@nadia',
         ])->assertOk();
 
-        // Register FCM token for User A
+        // Register FCM token for User A (identity comes from Bearer token)
+        $this->withFirebaseToken($uidA, $userA);
         $this->postJson('/api/users/fcm-token', [
-            'email' => $userA,
             'fcm_token' => 'fake_fcm_device_token_abc',
             'platform' => 'android',
         ])->assertOk()->assertJsonPath('status', 'ok');
@@ -424,11 +434,13 @@ class TalkieIntegrationTest extends TestCase
         ])->assertOk();
 
         // User B receives follow_back notification; User A receives follow notification
-        $this->getJson('/api/notifications?viewer_email=' . urlencode($userA))
+        $this->withFirebaseToken($uidA, $userA);
+        $this->getJson('/api/notifications')
             ->assertOk()
             ->assertJsonFragment(['type' => 'follow', 'actor_email' => $userB]);
 
-        $this->getJson('/api/notifications?viewer_email=' . urlencode($userB))
+        $this->withFirebaseToken($uidB, $userB);
+        $this->getJson('/api/notifications')
             ->assertOk()
             ->assertJsonFragment(['type' => 'follow_back', 'actor_email' => $userA]);
 
@@ -443,7 +455,8 @@ class TalkieIntegrationTest extends TestCase
             'is_anonymous' => false,
         ])->assertCreated();
 
-        $this->getJson('/api/notifications?viewer_email=' . urlencode($userA))
+        $this->withFirebaseToken($uidA, $userA);
+        $this->getJson('/api/notifications')
             ->assertOk()
             ->assertJsonFragment(['type' => 'friend_post', 'related_post_id' => 'menfess_friend_notif_1']);
 
@@ -461,7 +474,8 @@ class TalkieIntegrationTest extends TestCase
             'text' => 'Mantap banget!',
         ])->assertCreated();
 
-        $this->getJson('/api/notifications?viewer_email=' . urlencode($userB))
+        $this->withFirebaseToken($uidB, $userB);
+        $this->getJson('/api/notifications')
             ->assertOk()
             ->assertJsonFragment(['type' => 'like', 'actor_email' => $userA])
             ->assertJsonFragment(['type' => 'comment', 'actor_email' => $userA]);
@@ -473,15 +487,16 @@ class TalkieIntegrationTest extends TestCase
             'message' => 'Hai Zaki, ada info tugas!',
         ])->assertOk();
 
-        $notifResA = $this->getJson('/api/notifications?viewer_email=' . urlencode($userA))
+        $this->withFirebaseToken($uidA, $userA);
+        $notifResA = $this->getJson('/api/notifications')
             ->assertOk()
             ->assertJsonFragment(['type' => 'message', 'actor_email' => $userB]);
 
         $firstNotifId = $notifResA->json('data.0.id');
         $this->postJson("/api/notifications/{$firstNotifId}/read")->assertOk();
-        $this->postJson('/api/notifications/read-all', ['viewer_email' => $userA])->assertOk();
+        $this->postJson('/api/notifications/read-all')->assertOk();
 
-        $this->getJson('/api/notifications?viewer_email=' . urlencode($userA))
+        $this->getJson('/api/notifications')
             ->assertOk()
             ->assertJsonPath('unread_count', 0);
     }
