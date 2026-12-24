@@ -14,6 +14,9 @@ use App\Services\FcmNotificationService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Str;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
 
 class TalkieApiController extends Controller
@@ -618,6 +621,85 @@ class TalkieApiController extends Controller
             'status' => 'created',
             'data' => $this->formatPost($post, $userEmail ?? '', $avatarMap),
         ], 201);
+    }
+
+    public function uploadMenfessImage(Request $request): JsonResponse
+    {
+        $validator = Validator::make($request->all(), [
+            'image' => ['required', 'file', 'image', 'mimes:jpg,jpeg,png,webp', 'max:5120'],
+        ], [
+            'image.required' => 'File gambar wajib dikirim.',
+            'image.uploaded' => 'File gambar gagal diunggah.',
+            'image.file' => 'File gambar tidak valid.',
+            'image.image' => 'File harus berupa gambar.',
+            'image.mimes' => 'Format gambar harus JPEG, PNG, atau WebP.',
+            'image.max' => 'Ukuran gambar maksimal 5 MB.',
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json([
+                'message' => $validator->errors()->first('image'),
+                'errors' => $validator->errors(),
+            ], 422);
+        }
+
+        $file = $request->file('image');
+        $extension = match ($file->getMimeType()) {
+            'image/jpeg' => 'jpg',
+            'image/png' => 'png',
+            'image/webp' => 'webp',
+            default => null,
+        };
+
+        if ($extension === null) {
+            return response()->json([
+                'message' => 'Format gambar harus JPEG, PNG, atau WebP.',
+            ], 422);
+        }
+
+        $path = 'menfess/' . Str::uuid()->toString() . '.' . $extension;
+        $stream = fopen($file->getRealPath(), 'r');
+
+        if ($stream === false) {
+            return response()->json([
+                'message' => 'File gambar tidak dapat dibaca.',
+            ], 422);
+        }
+
+        try {
+            $disk = Storage::disk('cloudinary');
+
+            if (! $disk->put($path, $stream)) {
+                throw new \RuntimeException('Gagal menyimpan gambar ke Cloudinary.');
+            }
+
+            $url = $disk->url($path);
+        } catch (\Throwable $e) {
+            report($e);
+
+            return response()->json([
+                'message' => 'Gagal mengunggah gambar ke Cloudinary.',
+            ], 500);
+        } finally {
+            if (is_resource($stream)) {
+                fclose($stream);
+            }
+        }
+
+        $host = strtolower((string) parse_url($url, PHP_URL_HOST));
+        $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
+        $isCloudinaryHost = $host === 'res.cloudinary.com' || str_ends_with($host, '.cloudinary.com');
+
+        if ($scheme !== 'https' || ! $isCloudinaryHost) {
+            return response()->json([
+                'message' => 'URL gambar Cloudinary tidak valid.',
+            ], 500);
+        }
+
+        return response()->json([
+            'status' => 'ok',
+            'image_url' => $url,
+        ]);
     }
 
     public function toggleLike(Request $request, string $id): JsonResponse

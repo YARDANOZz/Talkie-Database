@@ -20,6 +20,8 @@ Route::middleware(VerifyFirebaseIdToken::class)->group(function () {
     Route::post('/users/fcm-token', [TalkieApiController::class, 'registerFcmToken']);
     Route::delete('/users/fcm-token', [TalkieApiController::class, 'releaseFcmToken']);
 
+    Route::post('/menfess/image', [TalkieApiController::class, 'uploadMenfessImage']);
+
     Route::get('/notifications', [TalkieApiController::class, 'getNotifications']);
     Route::post('/notifications/read-all', [TalkieApiController::class, 'markAllNotificationsRead']);
     Route::post('/notifications/{id}/read', [TalkieApiController::class, 'markNotificationRead']);
