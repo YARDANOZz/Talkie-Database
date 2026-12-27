@@ -22,12 +22,16 @@ class ChatMessage extends Model
         'file_name',
         'file_size',
         'duration',
+        'delivered_at',
+        'read_at',
     ];
 
     protected function casts(): array
     {
         return [
             'is_me' => 'boolean',
+            'delivered_at' => 'datetime',
+            'read_at' => 'datetime',
         ];
     }
 

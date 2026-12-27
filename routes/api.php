@@ -46,6 +46,7 @@ Route::middleware(VerifyFirebaseIdToken::class)->group(function () {
     Route::get('/chats', [TalkieApiController::class, 'getChats']);
     Route::get('/chats/{id}', [TalkieApiController::class, 'showChat']);
     Route::post('/chats', [TalkieApiController::class, 'storeChat']);
+    Route::post('/chats/media', [TalkieApiController::class, 'uploadChatMedia']);
     Route::post('/chats/{id}/messages', [TalkieApiController::class, 'storeChatMessage']);
     Route::post('/chats/{id}/read', [TalkieApiController::class, 'markChatAsRead']);
 });

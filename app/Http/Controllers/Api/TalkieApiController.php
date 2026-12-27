@@ -1516,6 +1516,8 @@ class TalkieApiController extends Controller
             ->orderByDesc('updated_at')
             ->get();
 
+        $this->markChatMessagesDelivered($rooms, $viewerEmail);
+
         $peerMap = $this->buildChatPeerUserMap($rooms, $viewerEmail);
         $friendSet = $this->buildFriendEmailSet($viewerEmail);
 
@@ -1538,6 +1540,8 @@ class TalkieApiController extends Controller
         if (! $room || ! $this->isChatParticipant($room, $viewerEmail)) {
             return response()->json(['message' => 'Chat room not found'], 404);
         }
+
+        $this->markChatMessagesDelivered(collect([$room]), $viewerEmail);
 
         $peerMap = $this->buildChatPeerUserMap(collect([$room]), $viewerEmail);
         $friendSet = $this->buildFriendEmailSet($viewerEmail);
@@ -1976,7 +1980,113 @@ class TalkieApiController extends Controller
         $room->unread_count = 0;
         $room->save();
 
+        $now = now();
+        $incomingQuery = ChatMessage::where('chat_room_id', $room->id)
+            ->whereNotNull('sender_email')
+            ->whereRaw('LOWER(sender_email) <> ?', [$authEmail]);
+        (clone $incomingQuery)
+            ->whereNull('delivered_at')
+            ->update(['delivered_at' => $now]);
+        (clone $incomingQuery)
+            ->whereNull('read_at')
+            ->update(['read_at' => $now]);
+
         return response()->json(['status' => 'ok']);
+    }
+
+    public function uploadChatMedia(Request $request): JsonResponse
+    {
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
+        }
+
+        $validator = Validator::make($request->all(), [
+            'file' => ['required', 'file', 'max:20480'],
+        ], [
+            'file.required' => 'File wajib dikirim.',
+            'file.uploaded' => 'File gagal diunggah.',
+            'file.file' => 'File tidak valid.',
+            'file.max' => 'Ukuran file maksimal 20 MB.',
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json([
+                'message' => $validator->errors()->first('file'),
+                'errors' => $validator->errors(),
+            ], 422);
+        }
+
+        $file = $request->file('file');
+        $originalName = trim((string) $file->getClientOriginalName());
+        $extension = strtolower((string) $file->getClientOriginalExtension());
+        $allowedExtensions = [
+            'jpg', 'jpeg', 'png', 'webp', 'gif',
+            'mp4', 'mov', 'webm', 'm4v', '3gp',
+            'mp3', 'wav', 'm4a', 'ogg', 'aac', 'opus', 'flac',
+            'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
+            'txt', 'zip', 'rar', '7z',
+        ];
+
+        if ($extension === '' || ! in_array($extension, $allowedExtensions, true)) {
+            return response()->json([
+                'message' => 'Format file tidak didukung.',
+            ], 422);
+        }
+
+        $path = 'chat/' . Str::uuid()->toString() . '.' . $extension;
+        $stream = fopen($file->getRealPath(), 'r');
+
+        if ($stream === false) {
+            return response()->json([
+                'message' => 'File tidak dapat dibaca.',
+            ], 422);
+        }
+
+        try {
+            $disk = Storage::disk('cloudinary');
+
+            if (! $disk->put($path, $stream)) {
+                throw new \RuntimeException('Gagal menyimpan file ke Cloudinary.');
+            }
+
+            $url = $disk->url($path);
+        } catch (\Throwable $e) {
+            report($e);
+
+            return response()->json([
+                'message' => 'Gagal mengunggah file ke Cloudinary.',
+            ], 500);
+        } finally {
+            if (is_resource($stream)) {
+                fclose($stream);
+            }
+        }
+
+        $host = strtolower((string) parse_url($url, PHP_URL_HOST));
+        $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
+        $isCloudinaryHost = $host === 'res.cloudinary.com' || str_ends_with($host, '.cloudinary.com');
+
+        if ($scheme !== 'https' || ! $isCloudinaryHost) {
+            return response()->json([
+                'message' => 'URL file Cloudinary tidak valid.',
+            ], 500);
+        }
+
+        $bytes = (int) $file->getSize();
+        if ($bytes >= 1024 * 1024) {
+            $sizeLabel = round($bytes / (1024 * 1024), 1) . ' MB';
+        } else {
+            $sizeLabel = max(1, (int) round($bytes / 1024)) . ' KB';
+        }
+
+        return response()->json([
+            'status' => 'ok',
+            'media_url' => $url,
+            'file_name' => $originalName !== '' ? $originalName : basename($path),
+            'file_size' => $sizeLabel,
+            'mime' => (string) $file->getMimeType(),
+        ]);
     }
 
     public function registerFcmToken(Request $request): JsonResponse
@@ -2637,8 +2747,45 @@ class TalkieApiController extends Controller
                     'file_name' => $m->file_name,
                     'file_size' => $m->file_size,
                     'duration' => $m->duration,
+                    'delivery_status' => $m->read_at !== null
+                        ? 'read'
+                        : ($m->delivered_at !== null ? 'delivered' : 'sent'),
                 ];
             })->values(),
         ];
+    }
+
+    private function markChatMessagesDelivered($rooms, string $viewerEmail): void
+    {
+        if ($viewerEmail === '' || $rooms->isEmpty()) {
+            return;
+        }
+
+        $roomIds = $rooms->pluck('id')->filter()->all();
+        if ($roomIds === []) {
+            return;
+        }
+
+        $now = now();
+        $updatedIds = ChatMessage::whereIn('chat_room_id', $roomIds)
+            ->whereNull('delivered_at')
+            ->whereNotNull('sender_email')
+            ->whereRaw('LOWER(sender_email) <> ?', [$viewerEmail])
+            ->pluck('id')
+            ->all();
+
+        if ($updatedIds !== []) {
+            ChatMessage::whereIn('id', $updatedIds)->update(['delivered_at' => $now]);
+        }
+
+        $updatedLookup = array_fill_keys($updatedIds, true);
+        foreach ($rooms as $room) {
+            foreach ($room->messages as $message) {
+                if (! isset($updatedLookup[$message->id])) {
+                    continue;
+                }
+                $message->delivered_at = $now;
+            }
+        }
     }
 }

@@ -636,4 +636,73 @@ class TalkieIntegrationTest extends TestCase
         $this->assertNotNull($updatedLegacy);
         $this->assertSame('Zaki Baru (@jekjekk_baru)', $updatedLegacy['author_name']);
     }
+
+    public function test_chat_message_ticks_follow_sent_delivered_read_lifecycle(): void
+    {
+        $userA = 'tick.a.250121001@unimal.ac.id';
+        $userB = 'tick.b.250121002@unimal.ac.id';
+        $uidA = 'firebase-tick-a';
+        $uidB = 'firebase-tick-b';
+
+        $this->withFirebaseToken($uidA, $userA);
+        $this->postJson('/api/users/sync', ['email' => $userA])->assertOk();
+        $this->withFirebaseToken($uidB, $userB);
+        $this->postJson('/api/users/sync', ['email' => $userB])->assertOk();
+
+        $this->withFirebaseToken($uidA, $userA);
+        $this->postJson('/api/chats', [
+            'id' => 'chat_ticks_1',
+            'recipient_email' => $userB,
+            'name' => 'Teman Tik',
+            'initial_message' => 'Cek centang',
+            'initial_message_id' => 'msg_tick_1',
+        ])->assertCreated();
+
+        $this->getJson('/api/chats/chat_ticks_1')
+            ->assertOk()
+            ->assertJsonPath('data.messages.0.delivery_status', 'sent');
+
+        $this->withFirebaseToken($uidB, $userB);
+        $this->getJson('/api/chats?viewer_email=' . urlencode($userB))
+            ->assertOk()
+            ->assertJsonPath('data.0.messages.0.is_me', false);
+
+        $this->withFirebaseToken($uidA, $userA);
+        $this->getJson('/api/chats/chat_ticks_1')
+            ->assertOk()
+            ->assertJsonPath('data.messages.0.delivery_status', 'delivered');
+
+        $this->withFirebaseToken($uidB, $userB);
+        $this->postJson('/api/chats/chat_ticks_1/read')->assertOk();
+
+        $this->withFirebaseToken($uidA, $userA);
+        $this->getJson('/api/chats/chat_ticks_1')
+            ->assertOk()
+            ->assertJsonPath('data.messages.0.delivery_status', 'read');
+        $this->assertDatabaseHas('chat_messages', [
+            'id' => 'msg_tick_1',
+            'chat_room_id' => 'chat_ticks_1',
+        ]);
+        $message = \App\Models\ChatMessage::findOrFail('msg_tick_1');
+        $this->assertNotNull($message->delivered_at);
+        $this->assertNotNull($message->read_at);
+    }
+
+    public function test_chat_media_upload_requires_auth_and_valid_file(): void
+    {
+        $this->postJson('/api/chats/media')->assertUnauthorized();
+
+        $email = 'media.chat.250121003@unimal.ac.id';
+        $this->withFirebaseToken('firebase-chat-media', $email);
+        $this->postJson('/api/users/sync', ['email' => $email])->assertOk();
+
+        $this->postJson('/api/chats/media', [])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('file');
+
+        $badFile = \Illuminate\Http\UploadedFile::fake()->create('payload.exe', 10, 'application/octet-stream');
+        $this->post('/api/chats/media', ['file' => $badFile], ['Accept' => 'application/json'])
+            ->assertUnprocessable()
+            ->assertJsonPath('message', 'Format file tidak didukung.');
+    }
 }
