@@ -24,9 +24,9 @@ class TalkieIntegrationTest extends TestCase
             ->assertOk()
             ->assertExactJson(['data' => []]);
 
-        $this->getJson('/api/chats')
-            ->assertOk()
-            ->assertExactJson(['data' => []]);
+        $this->getJson('/api/chats')->assertUnauthorized();
+        $this->withFirebaseToken('firebase-empty-chat', 'empty.chat.250121099@unimal.ac.id');
+        $this->getJson('/api/chats')->assertNotFound();
     }
 
     public function test_api_multi_user_menfess_and_chat_sync(): void
@@ -64,6 +64,7 @@ class TalkieIntegrationTest extends TestCase
             ->assertJsonMissing(['email' => $userA]);
 
         // User A uploads a menfess
+        $this->withFirebaseToken('firebase-andi-1', $userA);
         $this->postJson('/api/menfess', [
             'id' => 'menfess_user_a_1',
             'user_email' => $userA,
@@ -80,6 +81,7 @@ class TalkieIntegrationTest extends TestCase
             ->assertJsonPath('data.0.id', 'menfess_user_a_1')
             ->assertJsonPath('data.0.is_user_post', true);
 
+        $this->withFirebaseToken('firebase-budi-1', $userB);
         $this->getJson('/api/menfess?viewer_email=' . urlencode($userB))
             ->assertOk()
             ->assertJsonPath('data.0.id', 'menfess_user_a_1')
@@ -93,15 +95,18 @@ class TalkieIntegrationTest extends TestCase
             'text' => 'Komentar dari Budi!',
         ])->assertCreated();
 
+        $this->withFirebaseToken('firebase-andi-1', $userA);
         $this->getJson('/api/menfess/menfess_user_a_1?viewer_email=' . urlencode($userA))
             ->assertOk()
             ->assertJsonPath('data.comments.0.id', 'c_user_b_1')
-            ->assertJsonPath('data.comments.0.author_name', 'budi');
+            ->assertJsonPath('data.comments.0.author_name', 'budi')
+            ->assertJsonPath('data.comments.0.is_owner', false);
 
-        // User A starts an open chat room
+        // User A starts a direct chat room with User B
         $this->postJson('/api/chats', [
             'id' => 'chat_multi_1',
             'creator_email' => $userA,
+            'recipient_email' => $userB,
             'sender_email' => $userA,
             'name' => 'Obrolan Kampus',
             'tag' => 'Curhat',
@@ -110,6 +115,7 @@ class TalkieIntegrationTest extends TestCase
         ])->assertCreated();
 
         // User B sees User A's message with is_me = false
+        $this->withFirebaseToken('firebase-budi-1', $userB);
         $this->getJson('/api/chats?viewer_email=' . urlencode($userB))
             ->assertOk()
             ->assertJsonPath('data.0.id', 'chat_multi_1')
@@ -117,6 +123,7 @@ class TalkieIntegrationTest extends TestCase
             ->assertJsonPath('data.0.messages.0.text', 'Halo dari User A!');
 
         // User B sends a reply
+        $this->withFirebaseToken('firebase-budi-1', $userB);
         $this->postJson('/api/chats/chat_multi_1/messages', [
             'id' => 'msg_user_b_1',
             'sender_email' => $userB,
@@ -126,6 +133,7 @@ class TalkieIntegrationTest extends TestCase
         ])->assertCreated();
 
         // User A fetches single room: sees msg 1 as is_me=true, msg 2 as is_me=false
+        $this->withFirebaseToken('firebase-andi-1', $userA);
         $this->getJson('/api/chats/chat_multi_1?viewer_email=' . urlencode($userA))
             ->assertOk()
             ->assertJsonPath('data.messages.0.is_me', true)
@@ -269,10 +277,12 @@ class TalkieIntegrationTest extends TestCase
         $avatarUrl = $avatarRes->json('avatar_url');
         $this->assertNotEmpty($avatarUrl);
         $this->assertStringStartsWith('/api/avatars/', $avatarUrl);
-        $savedPath = public_path('uploads/avatars/' . basename($avatarUrl));
+        $savedPath = storage_path('app/avatars/' . basename($avatarUrl));
         $this->assertFileExists($savedPath);
 
-        $this->get($avatarUrl)->assertOk();
+        $avatarResponse = $this->get($avatarUrl)->assertOk();
+        $this->assertStringStartsWith('image/png', (string) $avatarResponse->headers->get('Content-Type'));
+        $this->assertSame('nosniff', $avatarResponse->headers->get('X-Content-Type-Options'));
 
         $this->getJson('/api/users/profile?email=' . urlencode($email))
             ->assertOk()
@@ -328,6 +338,7 @@ class TalkieIntegrationTest extends TestCase
             ->assertJsonPath('data.0.author_avatar_url', $avatarUrlB);
 
         // User A follows User B -> following
+        $this->withFirebaseToken('firebase-zaki-2', $userA);
         $this->postJson('/api/users/follow', [
             'follower_email' => $userA,
             'target_email' => $userB,
@@ -337,6 +348,7 @@ class TalkieIntegrationTest extends TestCase
             ->assertJsonPath('follow_status', 'following');
 
         // User B sees follow_status = 'follow_back' when inspecting User A
+        $this->withFirebaseToken('firebase-nadia-2', $userB);
         $this->getJson('/api/users/detail?email=' . urlencode($userA) . '&viewer_email=' . urlencode($userB))
             ->assertOk()
             ->assertJsonPath('user.follow_status', 'follow_back')
@@ -354,6 +366,7 @@ class TalkieIntegrationTest extends TestCase
             ->assertJsonPath('follow_status', 'friends');
 
         // User A greets User B via /api/users/greet (TikTok-style wave)
+        $this->withFirebaseToken('firebase-zaki-2', $userA);
         $greetRes = $this->postJson('/api/users/greet', [
             'sender_email' => $userA,
             'recipient_email' => $userB,
@@ -369,6 +382,7 @@ class TalkieIntegrationTest extends TestCase
         $this->assertNotEmpty($roomId);
 
         // User B sees the greeting in /api/chats
+        $this->withFirebaseToken('firebase-nadia-2', $userB);
         $this->getJson('/api/chats?viewer_email=' . urlencode($userB))
             ->assertOk()
             ->assertJsonPath('data.0.id', $roomId)
@@ -376,6 +390,7 @@ class TalkieIntegrationTest extends TestCase
             ->assertJsonPath('data.0.messages.0.text', '👋 Hai Nadia! Salam kenal!');
 
         // Starting a "new chat" with Nadia (even by display name only) reuses the same room & preserves old messages
+        $this->withFirebaseToken('firebase-zaki-2', $userA);
         $reusedRes = $this->postJson('/api/chats', [
             'id' => 'chat_duplicate_attempt',
             'creator_email' => $userA,
@@ -391,7 +406,44 @@ class TalkieIntegrationTest extends TestCase
         $this->assertSame('👋 Hai Nadia! Salam kenal!', $reusedRes->json('data.messages.0.text'));
         $this->assertSame('Pesan lanjutan lewat Pesan Baru', $reusedRes->json('data.messages.1.text'));
 
-        @unlink(public_path('uploads/avatars/' . basename($avatarUrlB)));
+        @unlink(storage_path('app/avatars/' . basename($avatarUrlB)));
+    }
+
+    public function test_store_chat_does_not_reuse_room_with_different_peer_on_name_collision(): void
+    {
+        $userA = 'andi.250121099@unimal.ac.id';
+        $userB = 'budi.240121011@unimal.ac.id';
+        $userC = 'citra.250121022@unimal.ac.id';
+
+        foreach ([[$userA, 'Andi', '@andi'], [$userB, 'Nadia', '@nadia_b'], [$userC, 'Nadia', '@nadia_c']] as [$email, $name, $handle]) {
+            $this->withFirebaseToken('firebase-collision-' . md5($email), $email);
+            $this->postJson('/api/users/sync', [
+                'display_name' => $name,
+                'handle' => $handle,
+            ])->assertOk();
+        }
+
+        $this->withFirebaseToken('firebase-collision-' . md5($userA), $userA);
+        $greet = $this->postJson('/api/users/greet', [
+            'recipient_email' => $userB,
+            'message' => 'Halo Nadia B',
+        ])->assertOk();
+        $roomWithB = $greet->json('data.id');
+
+        $newChat = $this->postJson('/api/chats', [
+            'id' => 'chat_collision_nadia_c',
+            'recipient_email' => $userC,
+            'name' => 'Nadia',
+            'initial_message' => 'Halo Nadia C',
+            'initial_message_id' => 'msg_collision_nadia_c',
+        ])->assertCreated()
+            ->assertJsonPath('status', 'created')
+            ->assertJsonPath('data.peer_email', $userC);
+
+        $this->assertNotSame($roomWithB, $newChat->json('id'));
+        $this->getJson('/api/chats')
+            ->assertOk()
+            ->assertJsonCount(2, 'data');
     }
 
     public function test_api_social_notifications_and_fcm_token(): void
@@ -423,11 +475,13 @@ class TalkieIntegrationTest extends TestCase
         ])->assertOk()->assertJsonPath('status', 'ok');
 
         // 1. Follow & Follow Back notifications
+        $this->withFirebaseToken($uidB, $userB);
         $this->postJson('/api/users/follow', [
             'follower_email' => $userB,
             'target_email' => $userA,
         ])->assertOk();
 
+        $this->withFirebaseToken($uidA, $userA);
         $this->postJson('/api/users/follow', [
             'follower_email' => $userA,
             'target_email' => $userB,
@@ -481,6 +535,7 @@ class TalkieIntegrationTest extends TestCase
             ->assertJsonFragment(['type' => 'comment', 'actor_email' => $userA]);
 
         // 4. Incoming message notification
+        $this->withFirebaseToken($uidB, $userB);
         $this->postJson('/api/users/greet', [
             'sender_email' => $userB,
             'recipient_email' => $userA,

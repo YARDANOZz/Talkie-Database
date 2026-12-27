@@ -6,11 +6,16 @@ use App\Http\Controllers\Controller;
 use App\Models\ChatMessage;
 use App\Models\ChatRoom;
 use App\Models\MenfessComment;
+use App\Models\MenfessCommentLike;
 use App\Models\MenfessPost;
+use App\Models\MenfessPostLike;
+use App\Models\MenfessPostSave;
+use App\Models\MenfessRepost;
 use App\Models\TalkieUser;
 use App\Models\UserFollow;
 use App\Models\UserNotification;
 use App\Services\FcmNotificationService;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -21,6 +26,9 @@ use Symfony\Component\HttpFoundation\BinaryFileResponse;
 
 class TalkieApiController extends Controller
 {
+    /** @var array<string, array<string, bool>> */
+    private array $friendSetCache = [];
+
     public function health(): JsonResponse
     {
         return response()->json([
@@ -33,26 +41,50 @@ class TalkieApiController extends Controller
     public function serveAvatar(string $filename): BinaryFileResponse|JsonResponse
     {
         $safe = basename($filename);
-        $path = public_path('uploads/avatars/' . $safe);
+        if ($safe === '' || $safe !== $filename || str_contains($safe, '..')) {
+            return response()->json(['message' => 'Avatar not found'], 404);
+        }
+
+        $path = storage_path('app/avatars/' . $safe);
         if (! is_file($path)) {
+            $path = public_path('uploads/avatars/' . $safe);
+        }
+        if (! is_file($path)) {
+            return response()->json(['message' => 'Avatar not found'], 404);
+        }
+
+        $mime = $this->detectAvatarMime((string) file_get_contents($path));
+        if ($mime === null) {
             return response()->json(['message' => 'Avatar not found'], 404);
         }
 
         return response()->file($path, [
             'Cache-Control' => 'public, max-age=86400',
+            'Content-Type' => $mime,
+            'X-Content-Type-Options' => 'nosniff',
+            'Content-Disposition' => 'inline; filename="' . $safe . '"',
         ]);
     }
 
     public function getUsers(Request $request): JsonResponse
     {
-        $viewerEmail = strtolower(trim((string) (
-            $request->query('viewer_email') ?: $request->query('exclude_email', '')
-        )));
+        $viewerEmail = $this->resolveViewerEmail($request);
         $search = strtolower(trim((string) $request->query('search', '')));
 
+        $excludeEmails = [];
+        $requestExcludes = $request->query('exclude_email');
+        if (is_string($requestExcludes)) {
+            foreach (explode(',', $requestExcludes) as $excluded) {
+                $normalized = strtolower(trim($excluded));
+                if ($normalized !== '') {
+                    $excludeEmails[] = $normalized;
+                }
+            }
+        }
+
         $query = TalkieUser::where('status', 'active')->orderByDesc('last_seen_at');
-        if ($viewerEmail !== '') {
-            $query->where('email', '!=', $viewerEmail);
+        if ($excludeEmails !== []) {
+            $query->whereNotIn('email', array_values(array_unique($excludeEmails)));
         }
         if ($search !== '') {
             $query->where(function ($q) use ($search) {
@@ -106,7 +138,8 @@ class TalkieApiController extends Controller
     public function getUserDetail(Request $request): JsonResponse
     {
         $targetEmail = strtolower(trim((string) $request->query('email', '')));
-        $viewerEmail = strtolower(trim((string) $request->query('viewer_email', '')));
+        $viewerEmail = $this->resolveViewerEmail($request);
+        $viewerUid = $this->authenticatedFirebaseUid($request);
 
         if ($targetEmail === '') {
             return response()->json(['message' => 'Email is required'], 422);
@@ -126,14 +159,28 @@ class TalkieApiController extends Controller
             ->exists();
         $isFriend = $isFollowing && $isFollower;
 
-        $postsQuery = MenfessPost::where('status', 'published')
+        $posts = MenfessPost::where('status', 'published')
             ->where('user_email', $targetEmail)
             ->where('is_anonymous', false)
-            ->with(['talkieUser', 'comments.replies'])
-            ->orderByDesc('created_at');
+            ->with(['talkieUser', 'comments.replies', 'reposts'])
+            ->orderByDesc('created_at')
+            ->get();
 
-        $posts = $postsQuery->get();
-        $avatarMap = $this->buildAvatarMapFromPosts($posts);
+        $friendSet = $this->friendSetFor($viewerEmail);
+        $repostRows = MenfessRepost::where('user_email', $targetEmail)
+            ->whereHas('post', fn ($q) => $q->where('status', 'published'))
+            ->with(['post.talkieUser', 'post.comments.replies', 'post.reposts'])
+            ->orderByDesc('updated_at')
+            ->orderByDesc('id')
+            ->get();
+        $repostedPosts = $repostRows
+            ->filter(fn (MenfessRepost $row) => $this->isRepostVisible($row, $viewerEmail, $friendSet))
+            ->map(fn (MenfessRepost $row) => $row->post)
+            ->filter()
+            ->unique('id')
+            ->values();
+
+        $avatarMap = $this->buildAvatarMapFromPosts($posts->concat($repostedPosts));
 
         $totalMenfessCount = MenfessPost::where('status', 'published')
             ->where('user_email', $targetEmail)
@@ -155,22 +202,35 @@ class TalkieApiController extends Controller
                 'likes_count' => $totalLikes,
             ]),
             'posts' => $posts->map(
-                fn (MenfessPost $p) => $this->formatPost($p, $viewerEmail, $avatarMap)
+                fn (MenfessPost $p) => $this->formatPost($p, $viewerEmail, $avatarMap, $viewerUid)
+            )->values(),
+            'reposted_posts' => $repostedPosts->map(
+                fn (MenfessPost $p) => $this->formatPost($p, $viewerEmail, $avatarMap, $viewerUid)
             )->values(),
         ]);
     }
 
     public function toggleFollow(Request $request): JsonResponse
     {
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
+        }
+
         $validated = $request->validate([
-            'follower_email' => ['required', 'email'],
+            'follower_email' => ['nullable', 'email'],
             'target_email' => ['required', 'email'],
             'action' => ['nullable', 'in:follow,unfollow,toggle'],
         ]);
 
-        $followerEmail = strtolower(trim($validated['follower_email']));
+        $followerEmail = strtolower(trim((string) $user->email));
         $targetEmail = strtolower(trim($validated['target_email']));
         $action = $validated['action'] ?? 'toggle';
+
+        if (isset($validated['follower_email'])
+            && strtolower(trim($validated['follower_email'])) !== $followerEmail) {
+            return response()->json(['message' => 'Tidak boleh mengubah relasi akun lain.'], 403);
+        }
 
         if ($followerEmail === $targetEmail) {
             return response()->json(['message' => 'Tidak bisa mengikuti akun sendiri.'], 422);
@@ -206,6 +266,8 @@ class TalkieApiController extends Controller
             }
         }
 
+        $this->friendSetCache = [];
+
         $isFollower = UserFollow::where('follower_email', $targetEmail)
             ->where('following_email', $followerEmail)
             ->exists();
@@ -214,7 +276,7 @@ class TalkieApiController extends Controller
         $viewerCounts = $this->getFollowCounts($followerEmail);
 
         if ($isFollowing) {
-            $actor = TalkieUser::where('email', $followerEmail)->first();
+            $actor = $user;
             $actorName = $actor?->display_name ?: explode('@', $followerEmail)[0];
             $notifType = $isFriend ? 'follow_back' : 'follow';
             $notifTitle = $isFriend ? 'Teman Baru!' : 'Pengikut Baru';
@@ -347,8 +409,13 @@ class TalkieApiController extends Controller
 
     public function updateUserProfile(Request $request): JsonResponse
     {
+        $authUser = $this->authenticatedUser($request);
+        if (! $authUser) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
+        }
+
         $validated = $request->validate([
-            'email' => ['required', 'email'],
+            'email' => ['nullable', 'email'],
             'new_email' => ['nullable', 'email'],
             'display_name' => ['required', 'string', 'max:150'],
             'handle' => ['required', 'string', 'max:100'],
@@ -360,53 +427,46 @@ class TalkieApiController extends Controller
             'role_label' => ['nullable', 'string', 'max:150'],
         ]);
 
-        $email = strtolower(trim($validated['email']));
-        $targetEmail = ! empty($validated['new_email'])
-            ? strtolower(trim($validated['new_email']))
-            : $email;
+        $authEmail = strtolower(trim((string) $authUser->email));
+        $email = isset($validated['email']) ? strtolower(trim($validated['email'])) : $authEmail;
+        if ($email !== $authEmail) {
+            return response()->json(['message' => 'Tidak boleh mengubah profil akun lain.'], 403);
+        }
 
-        if ($targetEmail !== $email && TalkieUser::where('email', $targetEmail)->exists()) {
-            return response()->json(['message' => 'Email baru sudah digunakan akun lain.'], 422);
+        if (! empty($validated['new_email'])
+            && strtolower(trim((string) $validated['new_email'])) !== $authEmail) {
+            return response()->json([
+                'message' => 'Email akun tidak dapat diubah. Perubahan email harus melalui Firebase Authentication.',
+            ], 422);
         }
 
         $rawHandle = ltrim(trim($validated['handle']), '@');
         $cleanHandle = $rawHandle !== '' ? '@' . $rawHandle : null;
 
-        $user = TalkieUser::firstOrNew(['email' => $email]);
-        if (! $user->exists) {
-            $shortName = $validated['campus_short_name'] ?? 'Unimal';
-            $angkatan = $validated['angkatan'] ?? '25';
-            $user->campus_short_name = $shortName;
-            $user->campus_full_name = $validated['campus_full_name'] ?? "Universitas {$shortName}";
-            $user->angkatan = $angkatan;
-            $user->nim_masked = $validated['nim_masked'] ?? "{$angkatan}0121***";
-            $user->role_label = $validated['role_label'] ?? "Mahasiswa {$shortName} '{$angkatan}";
-            $user->status = 'active';
-        }
-
-        $user->email = $targetEmail;
+        $user = $authUser;
         $user->display_name = trim($validated['display_name']);
         $user->handle = $cleanHandle;
         $user->bio = isset($validated['bio']) ? trim($validated['bio']) : null;
         $user->last_seen_at = now();
-        $user->save();
 
-        // Sinkronkan nama publik pada postingan & komentar non-anonim milik user ini
-        if ($user->display_name && $cleanHandle) {
-            MenfessPost::where('user_email', $email)
-                ->where('is_anonymous', false)
-                ->update([
-                    'user_email' => $targetEmail,
-                    'author_name' => "Dikirim publik ({$cleanHandle})",
-                ]);
-            MenfessComment::where('user_email', $email)
-                ->update([
-                    'user_email' => $targetEmail,
-                    'author_name' => $user->display_name,
-                ]);
-        }
+        DB::transaction(function () use ($user, $authEmail, $cleanHandle) {
+            $user->save();
 
-        $counts = $this->getFollowCounts($targetEmail);
+            if ($user->display_name && $cleanHandle) {
+                MenfessPost::where('user_email', $authEmail)
+                    ->where('is_anonymous', false)
+                    ->update([
+                        'author_name' => "Dikirim publik ({$cleanHandle})",
+                    ]);
+                MenfessComment::where('user_email', $authEmail)
+                    ->update([
+                        'author_name' => $user->display_name,
+                    ]);
+            }
+        });
+
+        $this->friendSetCache = [];
+        $counts = $this->getFollowCounts($authEmail);
 
         return response()->json([
             'status' => 'updated',
@@ -416,91 +476,138 @@ class TalkieApiController extends Controller
 
     public function uploadAvatar(Request $request): JsonResponse
     {
+        $authUser = $this->authenticatedUser($request);
+        if (! $authUser) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
+        }
+
         $validated = $request->validate([
-            'email' => ['required', 'email'],
-            'avatar' => ['nullable', 'image', 'max:5120'],
+            'email' => ['nullable', 'email'],
+            'avatar' => ['nullable', 'file'],
             'avatar_base64' => ['nullable', 'string'],
             'extension' => ['nullable', 'string', 'max:10'],
         ]);
 
-        $email = strtolower(trim($validated['email']));
-        $user = TalkieUser::firstOrCreate(
-            ['email' => $email],
-            [
-                'campus_short_name' => 'Unimal',
-                'campus_full_name' => 'Universitas Malikussaleh',
-                'angkatan' => '25',
-                'nim_masked' => '250121***',
-                'role_label' => "Mahasiswa Unimal '25",
-                'status' => 'active',
-                'last_seen_at' => now(),
-            ]
-        );
-
-        $dir = public_path('uploads/avatars');
-        if (! is_dir($dir)) {
-            mkdir($dir, 0755, true);
+        $authEmail = strtolower(trim((string) $authUser->email));
+        $email = isset($validated['email']) ? strtolower(trim($validated['email'])) : $authEmail;
+        if ($email !== $authEmail) {
+            return response()->json(['message' => 'Tidak boleh mengubah avatar akun lain.'], 403);
         }
 
-        $avatarUrl = null;
+        $maxBytes = 5 * 1024 * 1024;
+        $binary = null;
+
         if ($request->hasFile('avatar')) {
             $file = $request->file('avatar');
-            $ext = strtolower($file->getClientOriginalExtension() ?: 'jpg');
-            $filename = 'avatar_' . $user->id . '_' . time() . '.' . $ext;
-            $file->move($dir, $filename);
-            $avatarUrl = '/api/avatars/' . $filename;
-        } elseif (! empty($validated['avatar_base64'])) {
-            $rawBase64 = $validated['avatar_base64'];
-            $ext = strtolower($validated['extension'] ?? 'jpg');
-            if (preg_match('/^data:image\/([a-zA-Z0-9]+);base64,/', $rawBase64, $matches)) {
-                $ext = strtolower($matches[1]);
+            if (! $file || ! $file->isValid()) {
+                return response()->json(['message' => 'File foto profil tidak valid.'], 422);
+            }
+            $realPath = $file->getRealPath();
+            if ($realPath === false || ! is_file($realPath)) {
+                return response()->json(['message' => 'File foto profil tidak dapat dibaca.'], 422);
+            }
+            if ((int) filesize($realPath) > $maxBytes) {
+                return response()->json(['message' => 'Ukuran foto profil maksimal 5 MB.'], 422);
+            }
+            $contents = file_get_contents($realPath);
+            if ($contents === false || $contents === '') {
+                return response()->json(['message' => 'File foto profil tidak dapat dibaca.'], 422);
+            }
+            $binary = $contents;
+        } elseif (isset($validated['avatar_base64']) && trim((string) $validated['avatar_base64']) !== '') {
+            $rawBase64 = trim((string) $validated['avatar_base64']);
+            if (preg_match('/^data:image\/[a-zA-Z0-9.+-]+;base64,/', $rawBase64, $matches)) {
                 $rawBase64 = substr($rawBase64, strpos($rawBase64, ',') + 1);
-            }
-            $ext = preg_replace('/[^a-z0-9]/', '', $ext) ?: 'jpg';
-            if ($ext === 'jpeg') {
-                $ext = 'jpg';
-            }
-
-            $binary = base64_decode($rawBase64, true);
-            if ($binary === false || strlen($binary) === 0) {
+            } elseif (preg_match('/^data:/i', $rawBase64)) {
                 return response()->json(['message' => 'Format gambar tidak valid.'], 422);
             }
 
-            $filename = 'avatar_' . $user->id . '_' . time() . '.' . $ext;
-            file_put_contents($dir . DIRECTORY_SEPARATOR . $filename, $binary);
-            $avatarUrl = '/api/avatars/' . $filename;
+            $rawBase64 = preg_replace('/\s+/', '', $rawBase64) ?? '';
+            if (strlen($rawBase64) > 8 * 1024 * 1024) {
+                return response()->json(['message' => 'Ukuran foto profil maksimal 5 MB.'], 422);
+            }
+
+            $decoded = base64_decode($rawBase64, true);
+            if ($decoded === false || $decoded === '') {
+                return response()->json(['message' => 'Format gambar tidak valid.'], 422);
+            }
+            if (strlen($decoded) > $maxBytes) {
+                return response()->json(['message' => 'Ukuran foto profil maksimal 5 MB.'], 422);
+            }
+            $binary = $decoded;
         } else {
             return response()->json(['message' => 'File foto profil wajib dikirim.'], 422);
         }
 
-        // Hapus file avatar lama jika tersimpan lokal
-        if ($user->avatar_url) {
-            $oldFilename = basename($user->avatar_url);
-            $oldPath = public_path('uploads/avatars/' . $oldFilename);
-            if (is_file($oldPath)) {
-                @unlink($oldPath);
+        if (strlen($binary) > $maxBytes) {
+            return response()->json(['message' => 'Ukuran foto profil maksimal 5 MB.'], 422);
+        }
+
+        $mime = $this->detectAvatarMime($binary);
+        if ($mime === null) {
+            return response()->json([
+                'message' => 'Format foto profil harus JPEG, PNG, atau WebP yang valid.',
+            ], 422);
+        }
+
+        $info = @getimagesizefromstring($binary);
+        if (! is_array($info) || empty($info[0]) || empty($info[1]) || $info[0] > 10000 || $info[1] > 10000) {
+            return response()->json(['message' => 'Format gambar tidak valid.'], 422);
+        }
+
+        $extension = match ($mime) {
+            'image/jpeg' => 'jpg',
+            'image/png' => 'png',
+            'image/webp' => 'webp',
+            default => null,
+        };
+        if ($extension === null) {
+            return response()->json(['message' => 'Format gambar tidak valid.'], 422);
+        }
+
+        $dir = storage_path('app/avatars');
+        if (! is_dir($dir) && ! mkdir($dir, 0755, true) && ! is_dir($dir)) {
+            return response()->json(['message' => 'Gagal menyimpan foto profil.'], 500);
+        }
+
+        $filename = 'avatar_' . $authUser->id . '_' . Str::uuid()->toString() . '.' . $extension;
+        if (file_put_contents($dir . DIRECTORY_SEPARATOR . $filename, $binary) === false) {
+            return response()->json(['message' => 'Gagal menyimpan foto profil.'], 500);
+        }
+
+        $avatarUrl = '/api/avatars/' . $filename;
+
+        if ($authUser->avatar_url) {
+            $oldFilename = basename((string) (parse_url((string) $authUser->avatar_url, PHP_URL_PATH) ?: $authUser->avatar_url));
+            if ($oldFilename !== '' && preg_match('/^avatar_[A-Za-z0-9._-]+$/', $oldFilename)) {
+                foreach ([storage_path('app/avatars/' . $oldFilename), public_path('uploads/avatars/' . $oldFilename)] as $oldPath) {
+                    if (is_file($oldPath)) {
+                        @unlink($oldPath);
+                    }
+                }
             }
         }
 
-        $user->avatar_url = $avatarUrl;
-        $user->last_seen_at = now();
-        $user->save();
+        $authUser->avatar_url = $avatarUrl;
+        $authUser->last_seen_at = now();
+        $authUser->save();
 
-        $counts = $this->getFollowCounts($email);
+        $counts = $this->getFollowCounts($authEmail);
 
         return response()->json([
             'status' => 'ok',
             'avatar_url' => $avatarUrl,
-            'user' => array_merge($user->fresh()->toArray(), $counts),
+            'user' => array_merge($authUser->fresh()->toArray(), $counts),
         ]);
     }
 
     public function getMenfess(Request $request): JsonResponse
     {
-        $viewerEmail = strtolower(trim((string) $request->query('viewer_email', '')));
+        $viewerEmail = $this->resolveViewerEmail($request);
+        $viewerUid = $this->authenticatedFirebaseUid($request);
 
         $posts = MenfessPost::where('status', 'published')
-            ->with(['talkieUser', 'comments.replies'])
+            ->with(['talkieUser', 'comments.replies', 'reposts'])
             ->orderByDesc('created_at')
             ->get();
 
@@ -508,18 +615,19 @@ class TalkieApiController extends Controller
 
         return response()->json([
             'data' => $posts->map(
-                fn (MenfessPost $post) => $this->formatPost($post, $viewerEmail, $avatarMap)
+                fn (MenfessPost $post) => $this->formatPost($post, $viewerEmail, $avatarMap, $viewerUid)
             )->values(),
         ]);
     }
 
     public function showMenfess(Request $request, string $id): JsonResponse
     {
-        $viewerEmail = strtolower(trim((string) $request->query('viewer_email', '')));
+        $viewerEmail = $this->resolveViewerEmail($request);
+        $viewerUid = $this->authenticatedFirebaseUid($request);
 
         $post = MenfessPost::where('id', $id)
             ->where('status', 'published')
-            ->with(['talkieUser', 'comments.replies'])
+            ->with(['talkieUser', 'comments.replies', 'reposts'])
             ->first();
 
         if (! $post) {
@@ -529,12 +637,17 @@ class TalkieApiController extends Controller
         $avatarMap = $this->buildAvatarMapFromPosts(collect([$post]));
 
         return response()->json([
-            'data' => $this->formatPost($post, $viewerEmail, $avatarMap),
+            'data' => $this->formatPost($post, $viewerEmail, $avatarMap, $viewerUid),
         ]);
     }
 
     public function storeMenfess(Request $request): JsonResponse
     {
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
+        }
+
         $validated = $request->validate([
             'id' => ['nullable', 'string', 'max:100'],
             'user_email' => ['nullable', 'email'],
@@ -553,49 +666,52 @@ class TalkieApiController extends Controller
             'video_path' => ['nullable', 'string', 'max:255'],
         ]);
 
-        $userEmail = ! empty($validated['user_email'])
-            ? strtolower(trim($validated['user_email']))
-            : null;
-
-        $talkieUserId = null;
-        if ($userEmail !== null) {
-            $user = TalkieUser::where('email', $userEmail)->first();
-            $talkieUserId = $user?->id;
+        $userEmail = strtolower(trim((string) $user->email));
+        if (isset($validated['user_email'])
+            && strtolower(trim($validated['user_email'])) !== $userEmail) {
+            return response()->json(['message' => 'Tidak boleh membuat postingan atas nama akun lain.'], 403);
         }
 
         $postId = $validated['id'] ?? 'menfess_' . round(microtime(true) * 1000);
+        if (MenfessPost::where('id', $postId)->exists()) {
+            return response()->json(['message' => 'ID postingan sudah digunakan.'], 409);
+        }
 
-        $post = MenfessPost::updateOrCreate(
-            ['id' => $postId],
-            [
-                'talkie_user_id' => $talkieUserId,
-                'user_email' => $userEmail,
-                'author_name' => $validated['author_name'],
-                'author_handle' => $validated['author_handle'],
-                'time_ago' => $validated['time_ago'] ?? 'Baru saja',
-                'target_title' => $validated['target_title'] ?? null,
-                'content' => $validated['content'],
-                'tag' => $validated['tag'],
-                'category' => $validated['category'] ?? 'Curhat',
-                'base_type' => $validated['base_type'] ?? 'Base Talkie (-Ikie!)',
-                'is_anonymous' => $validated['is_anonymous'] ?? true,
-                'allow_comments' => $validated['allow_comments'] ?? true,
-                'is_user_post' => $validated['is_user_post'] ?? true,
-                'image_path' => $validated['image_path'] ?? null,
-                'video_path' => $validated['video_path'] ?? null,
-                'status' => 'published',
-            ]
-        );
+        $post = MenfessPost::create([
+            'id' => $postId,
+            'talkie_user_id' => $user->id,
+            'user_email' => $userEmail,
+            'author_name' => $validated['author_name'],
+            'author_handle' => $validated['author_handle'],
+            'time_ago' => $validated['time_ago'] ?? 'Baru saja',
+            'target_title' => $validated['target_title'] ?? null,
+            'content' => $validated['content'],
+            'tag' => $validated['tag'],
+            'category' => $validated['category'] ?? 'Curhat',
+            'base_type' => $validated['base_type'] ?? 'Base Talkie (-Ikie!)',
+            'is_anonymous' => $validated['is_anonymous'] ?? true,
+            'allow_comments' => $validated['allow_comments'] ?? true,
+            'is_user_post' => true,
+            'image_path' => $validated['image_path'] ?? null,
+            'video_path' => $validated['video_path'] ?? null,
+            'status' => 'published',
+        ]);
 
-        $post->load(['talkieUser', 'comments.replies']);
+        $post->load(['talkieUser', 'comments.replies', 'reposts']);
         $avatarMap = $this->buildAvatarMapFromPosts(collect([$post]));
 
         // Notifikasi untuk teman (saling follow) jika user membuat postingan baru
-        if ($userEmail !== null && ! $post->is_anonymous) {
-            $poster = TalkieUser::where('email', $userEmail)->first();
+        if (! $post->is_anonymous) {
+            $poster = $user;
             $posterName = $poster?->display_name ?: explode('@', $userEmail)[0];
-            $following = UserFollow::where('follower_email', $userEmail)->pluck('following_email')->all();
-            $followers = UserFollow::where('following_email', $userEmail)->pluck('follower_email')->all();
+            $following = UserFollow::where('follower_email', $userEmail)
+                ->pluck('following_email')
+                ->map(fn ($e) => strtolower((string) $e))
+                ->all();
+            $followers = UserFollow::where('following_email', $userEmail)
+                ->pluck('follower_email')
+                ->map(fn ($e) => strtolower((string) $e))
+                ->all();
             $friends = array_values(array_unique(array_intersect($following, $followers)));
 
             $fcm = app(FcmNotificationService::class);
@@ -619,7 +735,7 @@ class TalkieApiController extends Controller
 
         return response()->json([
             'status' => 'created',
-            'data' => $this->formatPost($post, $userEmail ?? '', $avatarMap),
+            'data' => $this->formatPost($post, $userEmail, $avatarMap, $this->authenticatedFirebaseUid($request)),
         ], 201);
     }
 
@@ -704,34 +820,75 @@ class TalkieApiController extends Controller
 
     public function toggleLike(Request $request, string $id): JsonResponse
     {
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
+        }
+
         $post = MenfessPost::find($id);
         if (! $post) {
             return response()->json(['message' => 'Menfess not found'], 404);
         }
 
-        $oldLikesCount = (int) $post->likes_count;
-        $wasLiked = (bool) $post->is_liked;
+        $validated = $request->validate([
+            'liker_email' => ['nullable', 'email'],
+        ]);
 
-        if ($request->has('is_liked') && $request->has('likes_count')) {
-            $post->is_liked = (bool) $request->boolean('is_liked');
-            $post->likes_count = max(0, (int) $request->integer('likes_count'));
-        } else {
-            $post->is_liked = ! $post->is_liked;
-            $post->likes_count = $post->is_liked ? $post->likes_count + 1 : max(0, $post->likes_count - 1);
+        $likerEmail = strtolower(trim((string) $user->email));
+        if (isset($validated['liker_email'])
+            && strtolower(trim($validated['liker_email'])) !== $likerEmail) {
+            return response()->json(['message' => 'Tidak boleh memanipulasi like akun lain.'], 403);
         }
-        $post->save();
 
-        $didLike = $request->has('is_liked')
-            ? ($request->boolean('is_liked') && ($post->likes_count > $oldLikesCount || ! $wasLiked))
-            : ($post->is_liked && ! $wasLiked);
+        $viewerUid = $this->authenticatedFirebaseUid($request);
+        $result = DB::transaction(function () use ($id, $viewerUid) {
+            $locked = MenfessPost::whereKey($id)->lockForUpdate()->first();
+            if (! $locked) {
+                return null;
+            }
 
-        $likerEmail = strtolower(trim((string) $request->input('liker_email', '')));
-        $ownerEmail = strtolower((string) ($post->user_email ?? ''));
-        if ($didLike && $likerEmail !== '' && $ownerEmail !== '' && $likerEmail !== $ownerEmail) {
-            $liker = TalkieUser::where('email', $likerEmail)->first();
+            $existing = MenfessPostLike::where('post_id', $locked->id)
+                ->where('user_id', $viewerUid)
+                ->first();
+            $didLike = false;
+            if ($existing) {
+                $existing->delete();
+            } else {
+                try {
+                    MenfessPostLike::create([
+                        'post_id' => $locked->id,
+                        'user_id' => $viewerUid,
+                    ]);
+                } catch (QueryException $e) {
+                    if (! MenfessPostLike::where('post_id', $locked->id)->where('user_id', $viewerUid)->exists()) {
+                        throw $e;
+                    }
+                }
+                $didLike = true;
+            }
+
+            $locked->likes_count = (int) ($locked->legacy_likes_count ?? 0)
+                + MenfessPostLike::where('post_id', $locked->id)->count();
+            $locked->save();
+
+            return [$locked, $didLike];
+        });
+
+        if (! $result) {
+            return response()->json(['message' => 'Menfess not found'], 404);
+        }
+
+        [$freshPost, $didLike] = $result;
+        $isLiked = MenfessPostLike::where('post_id', $freshPost->id)
+            ->where('user_id', $viewerUid)
+            ->exists();
+
+        $ownerEmail = strtolower((string) ($freshPost->user_email ?? ''));
+        if ($didLike && $ownerEmail !== '' && $likerEmail !== $ownerEmail) {
+            $liker = $user;
             $likerName = $liker?->display_name ?: explode('@', $likerEmail)[0];
-            $preview = mb_strimwidth($post->content, 0, 70, '...');
-            $isConfess = strtolower((string) $post->category) === 'confess' || $post->is_anonymous;
+            $preview = mb_strimwidth($freshPost->content, 0, 70, '...');
+            $isConfess = strtolower((string) $freshPost->category) === 'confess' || $freshPost->is_anonymous;
             $likeTitle = $isConfess
                 ? "{$likerName} menyukai postingan confess kamu"
                 : "{$likerName} menyukai postinganmu";
@@ -744,47 +901,275 @@ class TalkieApiController extends Controller
                 type: 'like',
                 title: $likeTitle,
                 body: "\"{$preview}\"",
-                relatedPostId: $post->id,
+                relatedPostId: $freshPost->id,
             );
         }
 
-        return response()->json(['status' => 'ok', 'likes_count' => $post->likes_count, 'is_liked' => $post->is_liked]);
+        return response()->json([
+            'status' => 'ok',
+            'likes_count' => (int) $freshPost->likes_count,
+            'is_liked' => $isLiked,
+        ]);
     }
 
     public function toggleRepost(Request $request, string $id): JsonResponse
     {
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
+        }
+
         $post = MenfessPost::find($id);
         if (! $post) {
             return response()->json(['message' => 'Menfess not found'], 404);
         }
 
-        if ($request->has('is_reposted') && $request->has('repost_count')) {
-            $post->is_reposted = (bool) $request->boolean('is_reposted');
-            $post->repost_count = max(0, (int) $request->integer('repost_count'));
-        } else {
-            $post->is_reposted = ! $post->is_reposted;
-            $post->repost_count = $post->is_reposted ? $post->repost_count + 1 : max(0, $post->repost_count - 1);
-        }
-        $post->save();
+        $validated = $request->validate([
+            'action' => ['nullable', 'in:repost,unrepost,toggle'],
+            'privacy' => ['nullable', 'in:' . implode(',', MenfessRepost::PRIVACY_VALUES)],
+            'is_reposted' => ['nullable', 'boolean'],
+            'user_email' => ['nullable', 'email'],
+            'repost_count' => ['nullable', 'integer'],
+        ]);
 
-        return response()->json(['status' => 'ok', 'repost_count' => $post->repost_count, 'is_reposted' => $post->is_reposted]);
+        $userEmail = strtolower(trim((string) $user->email));
+        if (isset($validated['user_email'])
+            && strtolower(trim($validated['user_email'])) !== $userEmail) {
+            return response()->json(['message' => 'Tidak boleh mengubah repost akun lain.'], 403);
+        }
+
+        $existing = MenfessRepost::where('post_id', $post->id)
+            ->where('user_email', $userEmail)
+            ->first();
+        $currentlyReposted = (bool) $existing;
+
+        $action = $validated['action'] ?? null;
+        if ($action === null) {
+            if ($request->has('is_reposted')) {
+                $shouldRepost = $request->boolean('is_reposted');
+            } else {
+                $action = 'toggle';
+            }
+        }
+
+        if (isset($shouldRepost)) {
+            // legacy handled above
+        } elseif ($action === 'repost') {
+            $shouldRepost = true;
+        } elseif ($action === 'unrepost') {
+            $shouldRepost = false;
+        } else {
+            $shouldRepost = ! $currentlyReposted;
+        }
+
+        $privacy = $validated['privacy'] ?? null;
+        $postFound = false;
+        $existing = DB::transaction(function () use ($post, $userEmail, $shouldRepost, $privacy, &$postFound) {
+            $lockedPost = MenfessPost::whereKey($post->id)->lockForUpdate()->first();
+            if (! $lockedPost) {
+                return null;
+            }
+            $postFound = true;
+
+            $row = MenfessRepost::where('post_id', $lockedPost->id)
+                ->where('user_email', $userEmail)
+                ->first();
+
+            if ($shouldRepost) {
+                if ($row) {
+                    if ($privacy !== null && $row->privacy !== $privacy) {
+                        $row->privacy = $privacy;
+                        $row->save();
+                    }
+                } else {
+                    try {
+                        $row = MenfessRepost::create([
+                            'post_id' => $lockedPost->id,
+                            'user_email' => $userEmail,
+                            'privacy' => $privacy ?? MenfessRepost::PRIVACY_EVERYONE,
+                        ]);
+                    } catch (QueryException $e) {
+                        $row = MenfessRepost::where('post_id', $lockedPost->id)
+                            ->where('user_email', $userEmail)
+                            ->first();
+                        if (! $row) {
+                            throw $e;
+                        }
+                        if ($privacy !== null && $row->privacy !== $privacy) {
+                            $row->privacy = $privacy;
+                            $row->save();
+                        }
+                    }
+                }
+            } elseif ($row) {
+                $row->delete();
+                $row = null;
+            }
+
+            return $row;
+        });
+
+        if (! $postFound) {
+            return response()->json(['message' => 'Menfess not found'], 404);
+        }
+
+        $freshPost = $post->fresh();
+        $this->refreshPostRepostCount($freshPost);
+
+        return response()->json([
+            'status' => 'ok',
+            'is_reposted' => $existing !== null,
+            'repost_privacy' => $existing?->privacy,
+            'repost_count' => $freshPost ? $this->visibleRepostCount($freshPost, $userEmail) : 0,
+        ]);
+    }
+
+    public function updateRepostPrivacy(Request $request, string $id): JsonResponse
+    {
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
+        }
+
+        $post = MenfessPost::find($id);
+        if (! $post) {
+            return response()->json(['message' => 'Menfess not found'], 404);
+        }
+
+        $validated = $request->validate([
+            'privacy' => ['required', 'in:' . implode(',', MenfessRepost::PRIVACY_VALUES)],
+            'user_email' => ['nullable', 'email'],
+        ]);
+
+        $userEmail = strtolower(trim((string) $user->email));
+        if (isset($validated['user_email'])
+            && strtolower(trim($validated['user_email'])) !== $userEmail) {
+            return response()->json(['message' => 'Tidak boleh mengubah repost akun lain.'], 403);
+        }
+
+        $existing = MenfessRepost::where('post_id', $post->id)
+            ->where('user_email', $userEmail)
+            ->first();
+        if (! $existing) {
+            return response()->json(['message' => 'Repost tidak ditemukan.'], 404);
+        }
+
+        $existing->privacy = $validated['privacy'];
+        $existing->save();
+
+        return response()->json([
+            'status' => 'ok',
+            'is_reposted' => true,
+            'repost_privacy' => $existing->privacy,
+            'repost_count' => $this->visibleRepostCount($post->fresh(), $userEmail),
+        ]);
     }
 
     public function toggleSave(Request $request, string $id): JsonResponse
     {
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
+        }
+
         $post = MenfessPost::find($id);
         if (! $post) {
             return response()->json(['message' => 'Menfess not found'], 404);
         }
 
-        $post->is_saved = $request->has('is_saved') ? (bool) $request->boolean('is_saved') : ! $post->is_saved;
-        $post->save();
+        $validated = $request->validate([
+            'user_email' => ['nullable', 'email'],
+        ]);
+        $userEmail = strtolower(trim((string) $user->email));
+        if (isset($validated['user_email'])
+            && strtolower(trim($validated['user_email'])) !== $userEmail) {
+            return response()->json(['message' => 'Tidak boleh memanipulasi simpanan akun lain.'], 403);
+        }
 
-        return response()->json(['status' => 'ok', 'is_saved' => $post->is_saved]);
+        $viewerUid = $this->authenticatedFirebaseUid($request);
+        $saved = DB::transaction(function () use ($id, $viewerUid) {
+            $locked = MenfessPost::whereKey($id)->lockForUpdate()->first();
+            if (! $locked) {
+                return null;
+            }
+
+            $existing = MenfessPostSave::where('post_id', $locked->id)
+                ->where('user_id', $viewerUid)
+                ->first();
+            if ($existing) {
+                $existing->delete();
+
+                return false;
+            }
+
+            try {
+                MenfessPostSave::create([
+                    'post_id' => $locked->id,
+                    'user_id' => $viewerUid,
+                ]);
+            } catch (QueryException $e) {
+                if (! MenfessPostSave::where('post_id', $locked->id)->where('user_id', $viewerUid)->exists()) {
+                    throw $e;
+                }
+            }
+
+            return true;
+        });
+
+        if ($saved === null) {
+            return response()->json(['message' => 'Menfess not found'], 404);
+        }
+
+        $isSaved = MenfessPostSave::where('post_id', $post->id)
+            ->where('user_id', $viewerUid)
+            ->exists();
+
+        return response()->json(['status' => 'ok', 'is_saved' => $isSaved]);
+    }
+
+    public function destroyMenfess(Request $request, string $id): JsonResponse
+    {
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
+        }
+
+        $post = MenfessPost::find($id);
+        if (! $post) {
+            return response()->json(['message' => 'Menfess not found'], 404);
+        }
+
+        if (! $this->ownsPost($user, $post)) {
+            return response()->json(['message' => 'Tidak boleh menghapus postingan akun lain.'], 403);
+        }
+
+        $deletedComments = 0;
+        DB::transaction(function () use ($post, &$deletedComments) {
+            $commentIds = MenfessComment::where('post_id', $post->id)->pluck('id')->all();
+            if ($commentIds !== []) {
+                MenfessCommentLike::whereIn('comment_id', $commentIds)->delete();
+            }
+            MenfessPostLike::where('post_id', $post->id)->delete();
+            MenfessPostSave::where('post_id', $post->id)->delete();
+            MenfessRepost::where('post_id', $post->id)->delete();
+            $deletedComments = MenfessComment::where('post_id', $post->id)->delete();
+            $post->delete();
+        });
+
+        return response()->json([
+            'status' => 'deleted',
+            'id' => $post->id,
+            'deleted_comments' => $deletedComments,
+        ]);
     }
 
     public function storeComment(Request $request, string $postId): JsonResponse
     {
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
+        }
+
         $post = MenfessPost::find($postId);
         if (! $post) {
             return response()->json(['message' => 'Menfess not found'], 404);
@@ -803,38 +1188,87 @@ class TalkieApiController extends Controller
             'image_path' => ['nullable', 'string', 'max:255'],
         ]);
 
-        $commentId = $validated['id'] ?? 'c_' . round(microtime(true) * 1000);
-        $userEmail = ! empty($validated['user_email'])
-            ? strtolower(trim($validated['user_email']))
-            : null;
+        $userEmail = strtolower(trim((string) $user->email));
+        if (isset($validated['user_email'])
+            && strtolower(trim($validated['user_email'])) !== $userEmail) {
+            return response()->json(['message' => 'Tidak boleh membuat komentar atas nama akun lain.'], 403);
+        }
 
-        $comment = MenfessComment::updateOrCreate(
-            ['id' => $commentId],
-            [
-                'post_id' => $post->id,
-                'parent_id' => $validated['parent_id'] ?? null,
+        $commentId = $validated['id'] ?? 'c_' . round(microtime(true) * 1000);
+        $parentId = $validated['parent_id'] ?? null;
+        if ($parentId === '') {
+            $parentId = null;
+        }
+
+        $text = trim((string) ($validated['text'] ?? ''));
+        $imagePath = $validated['image_path'] ?? null;
+        if ($text === '' && ($imagePath === null || trim($imagePath) === '')) {
+            return response()->json(['message' => 'Komentar tidak boleh kosong.'], 422);
+        }
+
+        $conflict = false;
+        $parentInvalid = false;
+        $postMissing = false;
+        $comment = DB::transaction(function () use ($post, $commentId, $parentId, $userEmail, $validated, $text, $imagePath, &$conflict, &$parentInvalid, &$postMissing) {
+            $lockedPost = MenfessPost::whereKey($post->id)->lockForUpdate()->first();
+            if (! $lockedPost) {
+                $postMissing = true;
+
+                return null;
+            }
+            if (MenfessComment::whereKey($commentId)->exists()) {
+                $conflict = true;
+
+                return null;
+            }
+            if ($parentId !== null) {
+                $parent = MenfessComment::whereKey($parentId)
+                    ->where('post_id', $lockedPost->id)
+                    ->lockForUpdate()
+                    ->first();
+                if (! $parent) {
+                    $parentInvalid = true;
+
+                    return null;
+                }
+            }
+
+            $created = MenfessComment::create([
+                'id' => $commentId,
+                'post_id' => $lockedPost->id,
+                'parent_id' => $parentId,
                 'user_email' => $userEmail,
                 'author_name' => $validated['author_name'],
                 'time_ago' => $validated['time_ago'] ?? 'Baru saja',
-                'text' => $validated['text'] ?? '',
+                'text' => $text,
                 'avatar_initials' => $validated['avatar_initials'] ?? 'TK',
                 'avatar_bg_color' => $validated['avatar_bg_color'] ?? '#38BDF8',
                 'reply_to_user' => $validated['reply_to_user'] ?? null,
-                'image_path' => $validated['image_path'] ?? null,
-            ]
-        );
+                'image_path' => $imagePath,
+            ]);
+            $lockedPost->replies_count = MenfessComment::where('post_id', $lockedPost->id)->count();
+            $lockedPost->save();
 
-        $post->replies_count = $post->allComments()->count();
-        $post->save();
+            return $created;
+        });
 
-        $avatarMap = [];
-        if ($userEmail !== null) {
-            $avatarMap[$userEmail] = TalkieUser::where('email', $userEmail)->value('avatar_url');
+        if ($postMissing) {
+            return response()->json(['message' => 'Menfess not found'], 404);
         }
+        if ($conflict) {
+            return response()->json(['message' => 'ID komentar sudah digunakan.'], 409);
+        }
+        if ($parentInvalid || ! $comment) {
+            return response()->json(['message' => 'Komentar induk tidak ditemukan pada postingan ini.'], 422);
+        }
+
+        $comment->load('replies');
+
+        $avatarMap = [$userEmail => $user->avatar_url];
 
         $ownerEmail = strtolower((string) ($post->user_email ?? ''));
         if ($userEmail !== null) {
-            $commenter = TalkieUser::where('email', $userEmail)->first();
+            $commenter = $user;
             $commenterName = $commenter?->display_name ?: $comment->author_name;
             $preview = mb_strimwidth((string) $comment->text, 0, 80, '...');
             $bodyText = $preview !== '' ? "\"{$preview}\"" : 'Mengirim foto pada komentar.';
@@ -879,45 +1313,200 @@ class TalkieApiController extends Controller
 
         return response()->json([
             'status' => 'created',
-            'data' => $this->formatComment($comment, $avatarMap),
+            'replies_count' => (int) MenfessPost::whereKey($post->id)->value('replies_count'),
+            'data' => $this->formatComment($comment, $avatarMap, $userEmail, $this->authenticatedFirebaseUid($request)),
         ], 201);
+    }
+
+    public function updateComment(Request $request, string $id): JsonResponse
+    {
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
+        }
+
+        $comment = MenfessComment::find($id);
+        if (! $comment) {
+            return response()->json(['message' => 'Comment not found'], 404);
+        }
+
+        if (! $this->ownsComment($user, $comment)) {
+            return response()->json(['message' => 'Tidak boleh mengubah komentar akun lain.'], 403);
+        }
+
+        $validated = $request->validate([
+            'text' => ['nullable', 'string', 'max:5000'],
+            'user_email' => ['nullable', 'email'],
+        ]);
+
+        $viewerEmail = strtolower(trim((string) $user->email));
+        if (isset($validated['user_email'])
+            && strtolower(trim($validated['user_email'])) !== $viewerEmail) {
+            return response()->json(['message' => 'Tidak boleh mengubah komentar akun lain.'], 403);
+        }
+
+        $newText = trim((string) ($validated['text'] ?? ''));
+        $hasImage = trim((string) ($comment->image_path ?? '')) !== '';
+        if ($newText === '' && ! $hasImage) {
+            return response()->json(['message' => 'Komentar tidak boleh kosong.'], 422);
+        }
+
+        $comment->text = $newText;
+        $comment->save();
+        $comment->load('replies');
+
+        $avatarMap = [$viewerEmail => $user->avatar_url];
+
+        return response()->json([
+            'status' => 'updated',
+            'data' => $this->formatComment($comment, $avatarMap, $viewerEmail, $this->authenticatedFirebaseUid($request)),
+        ]);
+    }
+
+    public function destroyComment(Request $request, string $id): JsonResponse
+    {
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
+        }
+
+        $comment = MenfessComment::find($id);
+        if (! $comment) {
+            return response()->json(['message' => 'Comment not found'], 404);
+        }
+
+        if (! $this->ownsComment($user, $comment)) {
+            return response()->json(['message' => 'Tidak boleh menghapus komentar akun lain.'], 403);
+        }
+
+        $deletedCount = 0;
+        $postId = $comment->post_id;
+        DB::transaction(function () use ($comment, $postId, &$deletedCount) {
+            $lockedPost = MenfessPost::whereKey($postId)->lockForUpdate()->first();
+            $all = MenfessComment::where('post_id', $postId)
+                ->get(['id', 'parent_id'])
+                ->groupBy('parent_id');
+            $toDelete = [$comment->id];
+            $queue = [$comment->id];
+            while ($queue !== []) {
+                $current = array_shift($queue);
+                foreach ($all->get($current, collect()) as $child) {
+                    $childId = (string) $child->id;
+                    if (! in_array($childId, $toDelete, true)) {
+                        $toDelete[] = $childId;
+                        $queue[] = $childId;
+                    }
+                }
+            }
+
+            $deletedCount = MenfessCommentLike::whereIn('comment_id', $toDelete)->delete();
+            $deletedCount = MenfessComment::whereIn('id', $toDelete)->delete();
+            if ($lockedPost) {
+                $lockedPost->replies_count = MenfessComment::where('post_id', $lockedPost->id)->count();
+                $lockedPost->save();
+            }
+        });
+
+        $remainingCount = MenfessPost::whereKey($postId)->value('replies_count');
+
+        return response()->json([
+            'status' => 'deleted',
+            'id' => $comment->id,
+            'post_id' => $postId,
+            'deleted_count' => $deletedCount,
+            'replies_count' => (int) $remainingCount,
+        ]);
     }
 
     public function toggleCommentLike(Request $request, string $commentId): JsonResponse
     {
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
+        }
+
         $comment = MenfessComment::find($commentId);
         if (! $comment) {
             return response()->json(['message' => 'Comment not found'], 404);
         }
 
-        if ($request->has('is_liked') && $request->has('likes_count')) {
-            $comment->is_liked = (bool) $request->boolean('is_liked');
-            $comment->likes_count = max(0, (int) $request->integer('likes_count'));
-        } else {
-            $comment->is_liked = ! $comment->is_liked;
-            $comment->likes_count = $comment->is_liked ? $comment->likes_count + 1 : max(0, $comment->likes_count - 1);
-        }
-        $comment->save();
+        $validated = $request->validate([
+            'liker_email' => ['nullable', 'email'],
+        ]);
 
-        return response()->json(['status' => 'ok', 'likes_count' => $comment->likes_count, 'is_liked' => $comment->is_liked]);
+        $viewerEmail = strtolower(trim((string) $user->email));
+        if (isset($validated['liker_email'])
+            && strtolower(trim($validated['liker_email'])) !== $viewerEmail) {
+            return response()->json(['message' => 'Tidak boleh memanipulasi like komentar akun lain.'], 403);
+        }
+
+        $viewerUid = $this->authenticatedFirebaseUid($request);
+        $result = DB::transaction(function () use ($commentId, $viewerUid) {
+            $locked = MenfessComment::whereKey($commentId)->lockForUpdate()->first();
+            if (! $locked) {
+                return null;
+            }
+
+            $existing = MenfessCommentLike::where('comment_id', $locked->id)
+                ->where('user_id', $viewerUid)
+                ->first();
+            if ($existing) {
+                $existing->delete();
+            } else {
+                try {
+                    MenfessCommentLike::create([
+                        'comment_id' => $locked->id,
+                        'user_id' => $viewerUid,
+                    ]);
+                } catch (QueryException $e) {
+                    if (! MenfessCommentLike::where('comment_id', $locked->id)->where('user_id', $viewerUid)->exists()) {
+                        throw $e;
+                    }
+                }
+            }
+
+            $locked->likes_count = (int) ($locked->legacy_likes_count ?? 0)
+                + MenfessCommentLike::where('comment_id', $locked->id)->count();
+            $locked->save();
+
+            return $locked;
+        });
+
+        if (! $result) {
+            return response()->json(['message' => 'Comment not found'], 404);
+        }
+
+        $isLiked = MenfessCommentLike::where('comment_id', $commentId)
+            ->where('user_id', $viewerUid)
+            ->exists();
+
+        return response()->json([
+            'status' => 'ok',
+            'likes_count' => (int) $result->likes_count,
+            'is_liked' => $isLiked,
+        ]);
     }
 
     public function getChats(Request $request): JsonResponse
     {
-        $viewerEmail = strtolower(trim((string) $request->query('viewer_email', '')));
-
-        $query = ChatRoom::with('messages')->orderByDesc('updated_at');
-
-        if ($viewerEmail !== '') {
-            $query->where(function ($q) use ($viewerEmail) {
-                $q->whereNull('recipient_email')
-                    ->orWhere('recipient_email', '')
-                    ->orWhere('creator_email', $viewerEmail)
-                    ->orWhere('recipient_email', $viewerEmail);
-            });
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
         }
 
-        $rooms = $query->get();
+        $viewerEmail = strtolower(trim((string) $user->email));
+        if ($viewerEmail === '') {
+            return response()->json(['message' => 'Email akun tidak tersedia.'], 422);
+        }
+
+        $rooms = ChatRoom::with('messages')
+            ->where(function ($q) use ($viewerEmail) {
+                $q->whereRaw('LOWER(creator_email) = ?', [$viewerEmail])
+                    ->orWhereRaw('LOWER(recipient_email) = ?', [$viewerEmail]);
+            })
+            ->orderByDesc('updated_at')
+            ->get();
+
         $peerMap = $this->buildChatPeerUserMap($rooms, $viewerEmail);
         $friendSet = $this->buildFriendEmailSet($viewerEmail);
 
@@ -930,9 +1519,14 @@ class TalkieApiController extends Controller
 
     public function showChat(Request $request, string $chatId): JsonResponse
     {
-        $viewerEmail = strtolower(trim((string) $request->query('viewer_email', '')));
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
+        }
+
+        $viewerEmail = strtolower(trim((string) $user->email));
         $room = ChatRoom::with('messages')->find($chatId);
-        if (! $room) {
+        if (! $room || ! $this->isChatParticipant($room, $viewerEmail)) {
             return response()->json(['message' => 'Chat room not found'], 404);
         }
 
@@ -946,15 +1540,24 @@ class TalkieApiController extends Controller
 
     public function greetUser(Request $request): JsonResponse
     {
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
+        }
+
         $validated = $request->validate([
-            'sender_email' => ['required', 'email'],
+            'sender_email' => ['nullable', 'email'],
             'recipient_email' => ['required', 'email'],
             'message' => ['nullable', 'string', 'max:500'],
             'send_greeting' => ['nullable', 'boolean'],
         ]);
 
-        $senderEmail = strtolower(trim($validated['sender_email']));
+        $senderEmail = strtolower(trim((string) $user->email));
         $recipientEmail = strtolower(trim($validated['recipient_email']));
+        if (isset($validated['sender_email'])
+            && strtolower(trim($validated['sender_email'])) !== $senderEmail) {
+            return response()->json(['message' => 'Tidak boleh menyapa atas nama akun lain.'], 403);
+        }
 
         if ($senderEmail === $recipientEmail) {
             return response()->json(['message' => 'Tidak bisa menyapa akun sendiri.'], 422);
@@ -1037,7 +1640,7 @@ class TalkieApiController extends Controller
             $room->touch();
             $room->save();
 
-            $sender = TalkieUser::where('email', $senderEmail)->first();
+            $sender = $user;
             $senderName = $sender?->display_name ?: explode('@', $senderEmail)[0];
             app(FcmNotificationService::class)->notifyUser(
                 recipientEmail: $recipientEmail,
@@ -1063,6 +1666,11 @@ class TalkieApiController extends Controller
 
     public function storeChat(Request $request): JsonResponse
     {
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
+        }
+
         $validated = $request->validate([
             'id' => ['nullable', 'string', 'max:100'],
             'creator_email' => ['nullable', 'email'],
@@ -1083,49 +1691,86 @@ class TalkieApiController extends Controller
             'last_time' => ['nullable', 'string', 'max:20'],
         ]);
 
+        $authEmail = strtolower(trim((string) $user->email));
+        if (isset($validated['creator_email'])
+            && strtolower(trim((string) $validated['creator_email'])) !== $authEmail) {
+            return response()->json(['message' => 'Tidak boleh membuat chat atas nama akun lain.'], 403);
+        }
+        if (isset($validated['sender_email'])
+            && strtolower(trim((string) $validated['sender_email'])) !== $authEmail) {
+            return response()->json(['message' => 'Tidak boleh mengirim pesan atas nama akun lain.'], 403);
+        }
+
         $roomId = $validated['id'] ?? 'chat_' . round(microtime(true) * 1000);
         $timeStr = $validated['last_time'] ?? now()->format('H:i');
 
-        $creatorEmail = ! empty($validated['creator_email'])
-            ? strtolower(trim($validated['creator_email']))
-            : null;
+        $creatorEmail = $authEmail;
         $recipientEmail = ! empty($validated['recipient_email'])
-            ? strtolower(trim($validated['recipient_email']))
+            ? strtolower(trim((string) $validated['recipient_email']))
             : null;
-        $senderEmail = ! empty($validated['sender_email'])
-            ? strtolower(trim($validated['sender_email']))
-            : $creatorEmail;
 
-        // Jika recipient_email belum diisi, cocokkan nama/handle ke akun TalkieUser yang ada
+        if ($recipientEmail !== null) {
+            if ($recipientEmail === $authEmail) {
+                return response()->json(['message' => 'Tidak bisa memulai chat dengan akun sendiri.'], 422);
+            }
+            if (! TalkieUser::where('email', $recipientEmail)->exists()) {
+                return response()->json(['message' => 'Akun tujuan tidak ditemukan.'], 422);
+            }
+        }
+
         $trimmedName = trim($validated['name']);
         if (! $recipientEmail && $trimmedName !== '') {
             $cleanHandle = '@' . ltrim($trimmedName, '@');
-            $matchedUser = TalkieUser::whereRaw('LOWER(display_name) = ?', [strtolower($trimmedName)])
-                ->orWhereRaw('LOWER(handle) = ?', [strtolower($cleanHandle)])
-                ->first();
-            if ($matchedUser && strtolower($matchedUser->email) !== $creatorEmail) {
+            $matchedUser = TalkieUser::where(function ($q) use ($trimmedName, $cleanHandle) {
+                $q->whereRaw('LOWER(display_name) = ?', [strtolower($trimmedName)])
+                    ->orWhereRaw('LOWER(handle) = ?', [strtolower($cleanHandle)]);
+            })->first();
+            if ($matchedUser && strtolower($matchedUser->email) !== $authEmail) {
                 $recipientEmail = strtolower($matchedUser->email);
             }
         }
 
         // Cari ruang obrolan yang sudah ada agar history chat lama tetap terjaga
         $existingDirect = null;
-        if ($creatorEmail && $recipientEmail) {
-            $existingDirect = ChatRoom::where(function ($q) use ($creatorEmail, $recipientEmail) {
-                $q->where('creator_email', $creatorEmail)->where('recipient_email', $recipientEmail);
-            })->orWhere(function ($q) use ($creatorEmail, $recipientEmail) {
-                $q->where('creator_email', $recipientEmail)->where('recipient_email', $creatorEmail);
+        if ($recipientEmail) {
+            $existingDirect = ChatRoom::where(function ($q) use ($authEmail, $recipientEmail) {
+                $q->whereRaw('LOWER(creator_email) = ?', [$authEmail])
+                    ->whereRaw('LOWER(recipient_email) = ?', [$recipientEmail]);
+            })->orWhere(function ($q) use ($authEmail, $recipientEmail) {
+                $q->whereRaw('LOWER(creator_email) = ?', [$recipientEmail])
+                    ->whereRaw('LOWER(recipient_email) = ?', [$authEmail]);
             })->first();
         }
 
-        if (! $existingDirect && $creatorEmail && $trimmedName !== '') {
-            $existingDirect = ChatRoom::where(function ($q) use ($creatorEmail, $trimmedName) {
-                $q->where('creator_email', $creatorEmail)
-                    ->whereRaw('LOWER(name) = ?', [strtolower($trimmedName)]);
-            })->orWhere(function ($q) use ($creatorEmail, $trimmedName) {
-                $q->where('recipient_email', $creatorEmail)
-                    ->whereRaw('LOWER(name) = ?', [strtolower($trimmedName)]);
-            })->first();
+        if (! $existingDirect && $trimmedName !== '') {
+            $nameQuery = ChatRoom::where(function ($q) use ($authEmail, $trimmedName) {
+                $q->where(function ($creator) use ($authEmail, $trimmedName) {
+                    $creator->whereRaw('LOWER(creator_email) = ?', [$authEmail])
+                        ->whereRaw('LOWER(name) = ?', [strtolower($trimmedName)]);
+                })->orWhere(function ($recipient) use ($authEmail, $trimmedName) {
+                    $recipient->whereRaw('LOWER(recipient_email) = ?', [$authEmail])
+                        ->whereRaw('LOWER(name) = ?', [strtolower($trimmedName)]);
+                });
+            });
+
+            if ($recipientEmail) {
+                // Jangan mencampur pesan ke ruang milik partner lain yang namanya kebetulan sama.
+                $nameQuery->where(function ($q) use ($authEmail, $recipientEmail) {
+                    $q->where(function ($mine) use ($authEmail, $recipientEmail) {
+                        $mine->whereRaw('LOWER(creator_email) = ?', [$authEmail])
+                            ->where(function ($peer) use ($recipientEmail) {
+                                $peer->whereNull('recipient_email')
+                                    ->orWhereRaw("TRIM(recipient_email) = ''")
+                                    ->orWhereRaw('LOWER(recipient_email) = ?', [$recipientEmail]);
+                            });
+                    })->orWhere(function ($theirs) use ($authEmail, $recipientEmail) {
+                        $theirs->whereRaw('LOWER(recipient_email) = ?', [$authEmail])
+                            ->whereRaw('LOWER(creator_email) = ?', [$recipientEmail]);
+                    });
+                });
+            }
+
+            $existingDirect = $nameQuery->first();
         }
 
         if ($existingDirect) {
@@ -1138,51 +1783,57 @@ class TalkieApiController extends Controller
             $room->touch();
             $room->save();
         } else {
-            $room = ChatRoom::updateOrCreate(
-                ['id' => $roomId],
-                [
-                    'creator_email' => $creatorEmail,
-                    'recipient_email' => $recipientEmail,
-                    'name' => $trimmedName,
-                    'tag' => $validated['tag'] ?? 'Curhat',
-                    'tag_color' => $validated['tag_color'] ?? '#38BDF8',
-                    'avatar_text' => $validated['avatar_text'] ?? 'AN',
-                    'avatar_color' => $validated['avatar_color'] ?? '#1E3A8A',
-                    'status' => $validated['status'] ?? 'Aktif baru saja • Enkripsi Anonim',
-                    'has_megaphone' => $validated['has_megaphone'] ?? true,
-                    'has_online_dot' => $validated['has_online_dot'] ?? true,
-                    'is_anonim' => $validated['is_anonim'] ?? true,
-                    'is_teman' => $validated['is_teman'] ?? false,
-                    'unread_count' => 0,
-                    'last_message' => $validated['initial_message'],
-                    'last_time' => $timeStr,
-                ]
-            );
+            if (ChatRoom::whereKey($roomId)->exists()) {
+                return response()->json(['message' => 'ID chat sudah digunakan.'], 409);
+            }
+            $room = ChatRoom::create([
+                'id' => $roomId,
+                'creator_email' => $creatorEmail,
+                'recipient_email' => $recipientEmail,
+                'name' => $trimmedName,
+                'tag' => $validated['tag'] ?? 'Curhat',
+                'tag_color' => $validated['tag_color'] ?? '#38BDF8',
+                'avatar_text' => $validated['avatar_text'] ?? 'AN',
+                'avatar_color' => $validated['avatar_color'] ?? '#1E3A8A',
+                'status' => $validated['status'] ?? 'Aktif baru saja • Enkripsi Anonim',
+                'has_megaphone' => $validated['has_megaphone'] ?? true,
+                'has_online_dot' => $validated['has_online_dot'] ?? true,
+                'is_anonim' => $validated['is_anonim'] ?? true,
+                'is_teman' => $validated['is_teman'] ?? false,
+                'unread_count' => 0,
+                'last_message' => $validated['initial_message'],
+                'last_time' => $timeStr,
+            ]);
         }
 
         $msgId = $validated['initial_message_id'] ?? 'msg_' . round(microtime(true) * 1000);
-        ChatMessage::updateOrCreate(
-            ['id' => $msgId],
-            [
+        $existingMsg = ChatMessage::whereKey($msgId)->first();
+        if ($existingMsg) {
+            if ($existingMsg->chat_room_id !== $room->id
+                || strtolower((string) $existingMsg->sender_email) !== $authEmail) {
+                return response()->json(['message' => 'ID pesan sudah digunakan.'], 409);
+            }
+        } else {
+            ChatMessage::create([
+                'id' => $msgId,
                 'chat_room_id' => $room->id,
-                'sender_email' => $senderEmail,
+                'sender_email' => $authEmail,
                 'is_me' => true,
                 'text' => $validated['initial_message'],
                 'time' => $timeStr,
                 'type' => 'text',
-            ]
-        );
+            ]);
+        }
 
-        if ($senderEmail && $room->recipient_email && strtolower($room->recipient_email) !== $senderEmail) {
-            $sender = TalkieUser::where('email', $senderEmail)->first();
+        if ($room->recipient_email && strtolower((string) $room->recipient_email) !== $authEmail) {
             $senderName = $room->is_anonim
                 ? 'Pesan Anonim'
-                : ($sender?->display_name ?: explode('@', $senderEmail)[0]);
+                : ($user->display_name ?: explode('@', $authEmail)[0]);
             app(FcmNotificationService::class)->notifyUser(
-                recipientEmail: strtolower($room->recipient_email),
-                actorEmail: $senderEmail,
+                recipientEmail: strtolower((string) $room->recipient_email),
+                actorEmail: $authEmail,
                 actorName: $senderName,
-                actorAvatarUrl: $room->is_anonim ? null : $sender?->avatar_url,
+                actorAvatarUrl: $room->is_anonim ? null : $user->avatar_url,
                 type: 'message',
                 title: "Pesan baru dari {$senderName}",
                 body: mb_strimwidth($validated['initial_message'], 0, 100, '...'),
@@ -1191,7 +1842,7 @@ class TalkieApiController extends Controller
         }
 
         $room->load('messages');
-        $viewer = $creatorEmail ?? '';
+        $viewer = $authEmail;
         $peerMap = $this->buildChatPeerUserMap(collect([$room]), $viewer);
         $friendSet = $this->buildFriendEmailSet($viewer);
 
@@ -1204,8 +1855,14 @@ class TalkieApiController extends Controller
 
     public function storeChatMessage(Request $request, string $chatId): JsonResponse
     {
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
+        }
+
         $room = ChatRoom::find($chatId);
-        if (! $room) {
+        $authEmail = strtolower(trim((string) $user->email));
+        if (! $room || ! $this->isChatParticipant($room, $authEmail)) {
             return response()->json(['message' => 'Chat room not found'], 404);
         }
 
@@ -1223,73 +1880,88 @@ class TalkieApiController extends Controller
             'last_message' => ['nullable', 'string'],
         ]);
 
+        if (isset($validated['sender_email'])
+            && strtolower(trim((string) $validated['sender_email'])) !== $authEmail) {
+            return response()->json(['message' => 'Tidak boleh mengirim pesan atas nama akun lain.'], 403);
+        }
+
         $msgId = $validated['id'] ?? 'msg_' . round(microtime(true) * 1000);
         $timeStr = $validated['time'] ?? now()->format('H:i');
-        $senderEmail = ! empty($validated['sender_email'])
-            ? strtolower(trim($validated['sender_email']))
-            : null;
+        $senderEmail = $authEmail;
 
-        $msg = ChatMessage::updateOrCreate(
-            ['id' => $msgId],
-            [
-                'chat_room_id' => $room->id,
-                'sender_email' => $senderEmail,
-                'is_me' => $validated['is_me'] ?? true,
-                'text' => $validated['text'] ?? '',
-                'time' => $timeStr,
-                'type' => $validated['type'] ?? 'text',
-                'media_path' => $validated['media_path'] ?? null,
-                'file_name' => $validated['file_name'] ?? null,
-                'file_size' => $validated['file_size'] ?? null,
-                'duration' => $validated['duration'] ?? null,
-            ]
-        );
+        $existingMsg = ChatMessage::whereKey($msgId)->first();
+        if ($existingMsg) {
+            if ($existingMsg->chat_room_id !== $room->id
+                || strtolower((string) $existingMsg->sender_email) !== $senderEmail) {
+                return response()->json(['message' => 'ID pesan sudah digunakan.'], 409);
+            }
+            return response()->json(['status' => 'created', 'id' => $existingMsg->id], 201);
+        }
+
+        $creator = strtolower((string) ($room->creator_email ?? ''));
+        $recipient = strtolower((string) ($room->recipient_email ?? ''));
+        $targetEmail = null;
+        if ($creator === $senderEmail && $recipient !== '') {
+            $targetEmail = $recipient;
+        } elseif ($recipient === $senderEmail && $creator !== '') {
+            $targetEmail = $creator;
+        }
+        if ($targetEmail === $senderEmail) {
+            $targetEmail = null;
+        }
+
+        $msg = ChatMessage::create([
+            'id' => $msgId,
+            'chat_room_id' => $room->id,
+            'sender_email' => $senderEmail,
+            'is_me' => $creator === $senderEmail || $recipient === '',
+            'text' => $validated['text'] ?? '',
+            'time' => $timeStr,
+            'type' => $validated['type'] ?? 'text',
+            'media_path' => $validated['media_path'] ?? null,
+            'file_name' => $validated['file_name'] ?? null,
+            'file_size' => $validated['file_size'] ?? null,
+            'duration' => $validated['duration'] ?? null,
+        ]);
 
         $room->last_message = $validated['last_message'] ?? ($validated['text'] ?: 'Pesan baru');
         $room->last_time = $timeStr;
+        if ($targetEmail !== null) {
+            $room->unread_count = (int) $room->unread_count + 1;
+        }
         $room->touch();
         $room->save();
 
-        if ($senderEmail) {
-            $creator = strtolower((string) ($room->creator_email ?? ''));
-            $recipient = strtolower((string) ($room->recipient_email ?? ''));
-            $targetEmail = null;
-            if ($creator === $senderEmail && $recipient !== '') {
-                $targetEmail = $recipient;
-            } elseif ($recipient === $senderEmail && $creator !== '') {
-                $targetEmail = $creator;
-            } elseif ($recipient !== '' && $recipient !== $senderEmail) {
-                $targetEmail = $recipient;
-            } elseif ($creator !== '' && $creator !== $senderEmail) {
-                $targetEmail = $creator;
-            }
-
-            if ($targetEmail !== null) {
-                $sender = TalkieUser::where('email', $senderEmail)->first();
-                $senderName = $room->is_anonim
-                    ? 'Pesan Anonim'
-                    : ($sender?->display_name ?: explode('@', $senderEmail)[0]);
-                $preview = $validated['last_message'] ?? ($validated['text'] ?: 'Mengirim lampiran baru');
-                app(FcmNotificationService::class)->notifyUser(
-                    recipientEmail: $targetEmail,
-                    actorEmail: $senderEmail,
-                    actorName: $senderName,
-                    actorAvatarUrl: $room->is_anonim ? null : $sender?->avatar_url,
-                    type: 'message',
-                    title: "Pesan baru dari {$senderName}",
-                    body: mb_strimwidth((string) $preview, 0, 100, '...'),
-                    relatedChatId: $room->id,
-                );
-            }
+        if ($targetEmail !== null) {
+            $senderName = $room->is_anonim
+                ? 'Pesan Anonim'
+                : ($user->display_name ?: explode('@', $senderEmail)[0]);
+            $preview = $validated['last_message'] ?? ($validated['text'] ?: 'Mengirim lampiran baru');
+            app(FcmNotificationService::class)->notifyUser(
+                recipientEmail: $targetEmail,
+                actorEmail: $senderEmail,
+                actorName: $senderName,
+                actorAvatarUrl: $room->is_anonim ? null : $user->avatar_url,
+                type: 'message',
+                title: "Pesan baru dari {$senderName}",
+                body: mb_strimwidth((string) $preview, 0, 100, '...'),
+                relatedChatId: $room->id,
+            );
         }
 
         return response()->json(['status' => 'created', 'id' => $msg->id], 201);
     }
 
-    public function markChatAsRead(string $chatId): JsonResponse
+    public function markChatAsRead(Request $request, string $chatId): JsonResponse
     {
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
+        }
+
         $room = ChatRoom::find($chatId);
-        if (! $room) {
+        $authEmail = strtolower(trim((string) $user->email));
+        if (! $room || ! $this->isChatParticipant($room, $authEmail)) {
             return response()->json(['message' => 'Chat room not found'], 404);
         }
         $room->unread_count = 0;
@@ -1439,6 +2111,146 @@ class TalkieApiController extends Controller
         return TalkieUser::where('firebase_uid', $uid)->first();
     }
 
+    private function isChatParticipant(ChatRoom $room, string $email): bool
+    {
+        $email = strtolower(trim($email));
+        if ($email === '') {
+            return false;
+        }
+
+        return strtolower(trim((string) ($room->creator_email ?? ''))) === $email
+            || strtolower(trim((string) ($room->recipient_email ?? ''))) === $email;
+    }
+
+    private function detectAvatarMime(string $binary): ?string
+    {
+        if ($binary === '') {
+            return null;
+        }
+
+        $mime = null;
+        if (function_exists('finfo_open')) {
+            $finfo = finfo_open(FILEINFO_MIME_TYPE);
+            if ($finfo !== false) {
+                $detected = finfo_buffer($finfo, $binary);
+                finfo_close($finfo);
+                if (is_string($detected) && trim($detected) !== '') {
+                    $mime = strtolower(trim($detected));
+                }
+            }
+        }
+
+        $info = @getimagesizefromstring($binary);
+        $imageMime = is_array($info) && isset($info['mime']) ? strtolower((string) $info['mime']) : null;
+        if ($mime === null || $mime === '' || $mime === 'application/octet-stream') {
+            $mime = $imageMime;
+        }
+
+        if (! in_array($mime, ['image/jpeg', 'image/png', 'image/webp'], true)) {
+            return null;
+        }
+        if ($imageMime === null || $imageMime !== $mime) {
+            return null;
+        }
+
+        return $mime;
+    }
+
+    private function resolveViewerEmail(Request $request): string
+    {
+        $user = $this->authenticatedUser($request);
+        if ($user && trim((string) $user->email) !== '') {
+            return strtolower(trim((string) $user->email));
+        }
+
+        $claimEmail = $request->attributes->get('firebase_email');
+        if (is_string($claimEmail) && filter_var(trim($claimEmail), FILTER_VALIDATE_EMAIL)) {
+            return strtolower(trim($claimEmail));
+        }
+
+        return '';
+    }
+
+    private function ownsPost(TalkieUser $user, MenfessPost $post): bool
+    {
+        $userEmail = strtolower(trim((string) $user->email));
+        $ownerEmail = strtolower(trim((string) ($post->user_email ?? '')));
+
+        if ($post->talkie_user_id !== null) {
+            return (string) $post->talkie_user_id === (string) $user->id;
+        }
+
+        return $ownerEmail !== '' && $ownerEmail === $userEmail;
+    }
+
+    private function ownsComment(TalkieUser $user, MenfessComment $comment): bool
+    {
+        $userEmail = strtolower(trim((string) $user->email));
+        $ownerEmail = strtolower(trim((string) ($comment->user_email ?? '')));
+
+        return $ownerEmail !== '' && $ownerEmail === $userEmail;
+    }
+
+    private function friendSetFor(string $viewerEmail): array
+    {
+        $viewerEmail = strtolower(trim($viewerEmail));
+        if ($viewerEmail === '') {
+            return [];
+        }
+        if (! array_key_exists($viewerEmail, $this->friendSetCache)) {
+            $this->friendSetCache[$viewerEmail] = $this->buildFriendEmailSet($viewerEmail);
+        }
+
+        return $this->friendSetCache[$viewerEmail];
+    }
+
+    private function isRepostVisible(MenfessRepost $row, string $viewerEmail, array $friendSet): bool
+    {
+        $viewerEmail = strtolower(trim($viewerEmail));
+        $rowOwner = strtolower(trim((string) $row->user_email));
+
+        if ($viewerEmail !== '' && $rowOwner === $viewerEmail) {
+            return true;
+        }
+        if ($row->privacy === MenfessRepost::PRIVACY_EVERYONE) {
+            return true;
+        }
+        if ($viewerEmail === '') {
+            return false;
+        }
+        if ($row->privacy === MenfessRepost::PRIVACY_FRIENDS) {
+            return isset($friendSet[$rowOwner]);
+        }
+
+        return false;
+    }
+
+    private function visibleRepostCount(MenfessPost $post, string $viewerEmail): int
+    {
+        $legacy = (int) ($post->legacy_repost_count ?? 0);
+        $rows = $post->relationLoaded('reposts')
+            ? $post->reposts
+            : MenfessRepost::where('post_id', $post->id)->get();
+        $friendSet = $this->friendSetFor($viewerEmail);
+        $visibleRows = $rows->filter(
+            fn (MenfessRepost $row) => $this->isRepostVisible($row, $viewerEmail, $friendSet)
+        )->count();
+
+        return $legacy + $visibleRows;
+    }
+
+    private function refreshPostRepostCount(?MenfessPost $post): void
+    {
+        if (! $post) {
+            return;
+        }
+        $legacy = (int) ($post->legacy_repost_count ?? 0);
+        $totalRows = MenfessRepost::where('post_id', $post->id)->count();
+        MenfessPost::whereKey($post->id)->update([
+            'repost_count' => $legacy + $totalRows,
+        ]);
+    }
+
     private function resolveFollowStatus(bool $isFollowing, bool $isFollower): string
     {
         if ($isFollowing && $isFollower) {
@@ -1547,20 +2359,36 @@ class TalkieApiController extends Controller
 
     private function buildFriendEmailSet(string $viewerEmail): array
     {
+        $viewerEmail = strtolower(trim($viewerEmail));
         if ($viewerEmail === '') {
             return [];
         }
-        $following = UserFollow::where('follower_email', $viewerEmail)->pluck('following_email')->all();
-        $followers = UserFollow::where('following_email', $viewerEmail)->pluck('follower_email')->all();
+        $following = UserFollow::where('follower_email', $viewerEmail)
+            ->pluck('following_email')
+            ->map(fn ($e) => strtolower((string) $e))
+            ->filter()
+            ->all();
+        $followers = UserFollow::where('following_email', $viewerEmail)
+            ->pluck('follower_email')
+            ->map(fn ($e) => strtolower((string) $e))
+            ->filter()
+            ->all();
 
-        return array_flip(array_intersect($following, $followers));
+        $friends = array_diff(array_intersect($following, $followers), [$viewerEmail]);
+
+        return array_flip(array_values(array_unique($friends)));
     }
 
-    private function formatPost(MenfessPost $post, string $viewerEmail = '', array $avatarMap = []): array
+    private function formatPost(MenfessPost $post, string $viewerEmail = '', array $avatarMap = [], string $viewerUid = ''): array
     {
+        $viewerEmail = strtolower(trim($viewerEmail));
+        $viewerUid = trim($viewerUid);
         $ownerEmail = strtolower((string) ($post->user_email ?: $post->talkieUser?->email ?: ''));
+        $linkedEmail = strtolower((string) ($post->talkieUser?->email ?? ''));
+        $isOwner = $viewerEmail !== ''
+            && ($ownerEmail === $viewerEmail || $linkedEmail === $viewerEmail);
         $isUserPost = $viewerEmail !== ''
-            ? ($ownerEmail !== '' && $ownerEmail === $viewerEmail)
+            ? $isOwner
             : $post->is_user_post;
 
         $authorAvatarUrl = null;
@@ -1568,9 +2396,33 @@ class TalkieApiController extends Controller
             $authorAvatarUrl = $avatarMap[$ownerEmail] ?? $post->talkieUser?->avatar_url;
         }
 
+        $reposts = $post->relationLoaded('reposts')
+            ? $post->reposts
+            : collect();
+        $friendSet = $this->friendSetFor($viewerEmail);
+        $myRepost = null;
+        if ($viewerEmail !== '') {
+            $myRepost = $reposts->first(
+                fn (MenfessRepost $row) => strtolower(trim((string) $row->user_email)) === $viewerEmail
+            );
+        }
+        $visibleRows = $reposts->filter(
+            fn (MenfessRepost $row) => $this->isRepostVisible($row, $viewerEmail, $friendSet)
+        )->count();
+        $legacyCount = (int) ($post->legacy_repost_count ?? 0);
+
+        $likesCount = (int) ($post->legacy_likes_count ?? 0)
+            + MenfessPostLike::where('post_id', $post->id)->count();
+        $isLiked = $viewerUid !== ''
+            && MenfessPostLike::where('post_id', $post->id)->where('user_id', $viewerUid)->exists();
+        $isSaved = $viewerUid !== ''
+            && MenfessPostSave::where('post_id', $post->id)->where('user_id', $viewerUid)->exists();
+
+        $exposeOwnerEmail = ! $post->is_anonymous || $isOwner;
+
         return [
             'id' => $post->id,
-            'user_email' => $ownerEmail !== '' ? $ownerEmail : null,
+            'user_email' => $exposeOwnerEmail && $ownerEmail !== '' ? $ownerEmail : null,
             'author_name' => $post->author_name,
             'author_handle' => $post->author_handle,
             'author_avatar_url' => $authorAvatarUrl,
@@ -1582,26 +2434,37 @@ class TalkieApiController extends Controller
             'base_type' => $post->base_type,
             'is_anonymous' => $post->is_anonymous,
             'allow_comments' => $post->allow_comments,
-            'likes_count' => $post->likes_count,
-            'is_liked' => $post->is_liked,
+            'likes_count' => $likesCount,
+            'is_liked' => $isLiked,
             'replies_count' => $post->replies_count,
-            'repost_count' => $post->repost_count,
-            'is_reposted' => $post->is_reposted,
-            'is_saved' => $post->is_saved,
+            'repost_count' => $legacyCount + $visibleRows,
+            'is_reposted' => $myRepost !== null,
+            'repost_privacy' => $myRepost?->privacy,
+            'is_saved' => $isSaved,
             'is_user_post' => $isUserPost,
+            'is_owner' => $isOwner,
             'image_path' => $post->image_path,
             'video_path' => $post->video_path,
             'music_title' => $post->music_title,
             'liked_by_text' => $post->liked_by_text,
             'hashtag' => $post->hashtag,
-            'comments' => $post->comments->map(fn (MenfessComment $c) => $this->formatComment($c, $avatarMap))->values(),
+            'comments' => $post->relationLoaded('comments')
+                ? $post->comments->map(fn (MenfessComment $c) => $this->formatComment($c, $avatarMap, $viewerEmail, $viewerUid))->values()
+                : [],
         ];
     }
 
-    private function formatComment(MenfessComment $comment, array $avatarMap = []): array
+    private function formatComment(MenfessComment $comment, array $avatarMap = [], string $viewerEmail = '', string $viewerUid = ''): array
     {
-        $email = strtolower((string) ($comment->user_email ?? ''));
+        $email = strtolower(trim((string) ($comment->user_email ?? '')));
+        $viewerEmail = strtolower(trim($viewerEmail));
+        $viewerUid = trim($viewerUid);
         $avatarUrl = $email !== '' ? ($avatarMap[$email] ?? null) : null;
+
+        $likesCount = (int) ($comment->legacy_likes_count ?? 0)
+            + MenfessCommentLike::where('comment_id', $comment->id)->count();
+        $isLiked = $viewerUid !== ''
+            && MenfessCommentLike::where('comment_id', $comment->id)->where('user_id', $viewerUid)->exists();
 
         return [
             'id' => $comment->id,
@@ -1610,14 +2473,15 @@ class TalkieApiController extends Controller
             'avatar_url' => $avatarUrl,
             'time_ago' => $comment->time_ago,
             'text' => $comment->text,
-            'likes_count' => $comment->likes_count,
-            'is_liked' => $comment->is_liked,
+            'likes_count' => $likesCount,
+            'is_liked' => $isLiked,
             'avatar_initials' => $comment->avatar_initials,
             'avatar_bg_color' => $comment->avatar_bg_color,
             'reply_to_user' => $comment->reply_to_user,
             'image_path' => $comment->image_path,
+            'is_owner' => $viewerEmail !== '' && $email === $viewerEmail,
             'replies' => $comment->relationLoaded('replies')
-                ? $comment->replies->map(fn (MenfessComment $r) => $this->formatComment($r, $avatarMap))->values()
+                ? $comment->replies->map(fn (MenfessComment $r) => $this->formatComment($r, $avatarMap, $viewerEmail, $viewerUid))->values()
                 : [],
         ];
     }

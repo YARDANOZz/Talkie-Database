@@ -26,9 +26,11 @@ class MenfessPost extends Model
         'is_anonymous',
         'allow_comments',
         'likes_count',
+        'legacy_likes_count',
         'is_liked',
         'replies_count',
         'repost_count',
+        'legacy_repost_count',
         'is_reposted',
         'is_saved',
         'is_user_post',
@@ -50,8 +52,10 @@ class MenfessPost extends Model
             'is_saved' => 'boolean',
             'is_user_post' => 'boolean',
             'likes_count' => 'integer',
+            'legacy_likes_count' => 'integer',
             'replies_count' => 'integer',
             'repost_count' => 'integer',
+            'legacy_repost_count' => 'integer',
         ];
     }
 
@@ -71,5 +75,10 @@ class MenfessPost extends Model
     {
         return $this->hasMany(MenfessComment::class, 'post_id')
             ->orderBy('created_at');
+    }
+
+    public function reposts(): HasMany
+    {
+        return $this->hasMany(MenfessRepost::class, 'post_id');
     }
 }

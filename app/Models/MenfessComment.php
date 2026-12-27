@@ -20,6 +20,7 @@ class MenfessComment extends Model
         'time_ago',
         'text',
         'likes_count',
+        'legacy_likes_count',
         'is_liked',
         'avatar_initials',
         'avatar_bg_color',
@@ -32,6 +33,7 @@ class MenfessComment extends Model
         return [
             'is_liked' => 'boolean',
             'likes_count' => 'integer',
+            'legacy_likes_count' => 'integer',
         ];
     }
 
