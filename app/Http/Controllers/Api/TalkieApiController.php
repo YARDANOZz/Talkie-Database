@@ -181,6 +181,7 @@ class TalkieApiController extends Controller
             ->values();
 
         $avatarMap = $this->buildAvatarMapFromPosts($posts->concat($repostedPosts));
+        $authorNameMap = $this->buildAuthorNameMapFromPosts($posts->concat($repostedPosts));
 
         $totalMenfessCount = MenfessPost::where('status', 'published')
             ->where('user_email', $targetEmail)
@@ -202,10 +203,10 @@ class TalkieApiController extends Controller
                 'likes_count' => $totalLikes,
             ]),
             'posts' => $posts->map(
-                fn (MenfessPost $p) => $this->formatPost($p, $viewerEmail, $avatarMap, $viewerUid)
+                fn (MenfessPost $p) => $this->formatPost($p, $viewerEmail, $avatarMap, $viewerUid, $authorNameMap)
             )->values(),
             'reposted_posts' => $repostedPosts->map(
-                fn (MenfessPost $p) => $this->formatPost($p, $viewerEmail, $avatarMap, $viewerUid)
+                fn (MenfessPost $p) => $this->formatPost($p, $viewerEmail, $avatarMap, $viewerUid, $authorNameMap)
             )->values(),
         ]);
     }
@@ -456,7 +457,7 @@ class TalkieApiController extends Controller
                 MenfessPost::where('user_email', $authEmail)
                     ->where('is_anonymous', false)
                     ->update([
-                        'author_name' => "Dikirim publik ({$cleanHandle})",
+                        'author_name' => $this->publicAuthorLabel($user->display_name, $user->handle, $user->display_name),
                     ]);
                 MenfessComment::where('user_email', $authEmail)
                     ->update([
@@ -612,10 +613,11 @@ class TalkieApiController extends Controller
             ->get();
 
         $avatarMap = $this->buildAvatarMapFromPosts($posts);
+        $authorNameMap = $this->buildAuthorNameMapFromPosts($posts);
 
         return response()->json([
             'data' => $posts->map(
-                fn (MenfessPost $post) => $this->formatPost($post, $viewerEmail, $avatarMap, $viewerUid)
+                fn (MenfessPost $post) => $this->formatPost($post, $viewerEmail, $avatarMap, $viewerUid, $authorNameMap)
             )->values(),
         ]);
     }
@@ -635,9 +637,10 @@ class TalkieApiController extends Controller
         }
 
         $avatarMap = $this->buildAvatarMapFromPosts(collect([$post]));
+        $authorNameMap = $this->buildAuthorNameMapFromPosts(collect([$post]));
 
         return response()->json([
-            'data' => $this->formatPost($post, $viewerEmail, $avatarMap, $viewerUid),
+            'data' => $this->formatPost($post, $viewerEmail, $avatarMap, $viewerUid, $authorNameMap),
         ]);
     }
 
@@ -677,11 +680,16 @@ class TalkieApiController extends Controller
             return response()->json(['message' => 'ID postingan sudah digunakan.'], 409);
         }
 
+        $isAnonymous = $validated['is_anonymous'] ?? true;
+        $authorName = $isAnonymous
+            ? $validated['author_name']
+            : $this->publicAuthorLabel($user->display_name, $user->handle, $validated['author_name']);
+
         $post = MenfessPost::create([
             'id' => $postId,
             'talkie_user_id' => $user->id,
             'user_email' => $userEmail,
-            'author_name' => $validated['author_name'],
+            'author_name' => $authorName,
             'author_handle' => $validated['author_handle'],
             'time_ago' => $validated['time_ago'] ?? 'Baru saja',
             'target_title' => $validated['target_title'] ?? null,
@@ -689,7 +697,7 @@ class TalkieApiController extends Controller
             'tag' => $validated['tag'],
             'category' => $validated['category'] ?? 'Curhat',
             'base_type' => $validated['base_type'] ?? 'Base Talkie (-Ikie!)',
-            'is_anonymous' => $validated['is_anonymous'] ?? true,
+            'is_anonymous' => $isAnonymous,
             'allow_comments' => $validated['allow_comments'] ?? true,
             'is_user_post' => true,
             'image_path' => $validated['image_path'] ?? null,
@@ -699,6 +707,7 @@ class TalkieApiController extends Controller
 
         $post->load(['talkieUser', 'comments.replies', 'reposts']);
         $avatarMap = $this->buildAvatarMapFromPosts(collect([$post]));
+        $authorNameMap = $this->buildAuthorNameMapFromPosts(collect([$post]));
 
         // Notifikasi untuk teman (saling follow) jika user membuat postingan baru
         if (! $post->is_anonymous) {
@@ -735,7 +744,7 @@ class TalkieApiController extends Controller
 
         return response()->json([
             'status' => 'created',
-            'data' => $this->formatPost($post, $userEmail, $avatarMap, $this->authenticatedFirebaseUid($request)),
+            'data' => $this->formatPost($post, $userEmail, $avatarMap, $this->authenticatedFirebaseUid($request), $authorNameMap),
         ], 201);
     }
 
@@ -2328,6 +2337,57 @@ class TalkieApiController extends Controller
             ->all();
     }
 
+    private function buildAuthorNameMapFromPosts($posts): array
+    {
+        $emails = [];
+        foreach ($posts as $post) {
+            if ($post->user_email) {
+                $emails[] = strtolower((string) $post->user_email);
+            }
+            if ($post->relationLoaded('talkieUser') && $post->talkieUser?->email) {
+                $emails[] = strtolower((string) $post->talkieUser->email);
+            }
+        }
+
+        $emails = array_values(array_unique($emails));
+        if (empty($emails)) {
+            return [];
+        }
+
+        $map = [];
+        $users = TalkieUser::whereIn('email', $emails)
+            ->get(['email', 'display_name', 'handle']);
+
+        foreach ($users as $user) {
+            $email = strtolower((string) $user->email);
+            $label = $this->publicAuthorLabel($user->display_name, $user->handle);
+            if ($label !== '') {
+                $map[$email] = $label;
+            }
+        }
+
+        return $map;
+    }
+
+    private function publicAuthorLabel(?string $displayName, ?string $handle, string $fallback = ''): string
+    {
+        $displayName = trim((string) $displayName);
+        $rawHandle = ltrim(trim((string) $handle), '@');
+        $formattedHandle = $rawHandle !== '' ? '@' . $rawHandle : '';
+
+        if ($displayName !== '' && $formattedHandle !== '') {
+            return "{$displayName} ({$formattedHandle})";
+        }
+        if ($displayName !== '') {
+            return $displayName;
+        }
+        if ($formattedHandle !== '') {
+            return $formattedHandle;
+        }
+
+        return $fallback;
+    }
+
     private function buildChatPeerUserMap($rooms, string $viewerEmail): array
     {
         if ($viewerEmail === '') {
@@ -2379,8 +2439,13 @@ class TalkieApiController extends Controller
         return array_flip(array_values(array_unique($friends)));
     }
 
-    private function formatPost(MenfessPost $post, string $viewerEmail = '', array $avatarMap = [], string $viewerUid = ''): array
-    {
+    private function formatPost(
+        MenfessPost $post,
+        string $viewerEmail = '',
+        array $avatarMap = [],
+        string $viewerUid = '',
+        array $authorNameMap = []
+    ): array {
         $viewerEmail = strtolower(trim($viewerEmail));
         $viewerUid = trim($viewerUid);
         $ownerEmail = strtolower((string) ($post->user_email ?: $post->talkieUser?->email ?: ''));
@@ -2390,6 +2455,9 @@ class TalkieApiController extends Controller
         $isUserPost = $viewerEmail !== ''
             ? $isOwner
             : $post->is_user_post;
+        $authorName = (! $post->is_anonymous && $ownerEmail !== '' && isset($authorNameMap[$ownerEmail]))
+            ? $authorNameMap[$ownerEmail]
+            : $post->author_name;
 
         $authorAvatarUrl = null;
         if (! $post->is_anonymous && $ownerEmail !== '') {
@@ -2423,7 +2491,7 @@ class TalkieApiController extends Controller
         return [
             'id' => $post->id,
             'user_email' => $exposeOwnerEmail && $ownerEmail !== '' ? $ownerEmail : null,
-            'author_name' => $post->author_name,
+            'author_name' => $authorName,
             'author_handle' => $post->author_handle,
             'author_avatar_url' => $authorAvatarUrl,
             'time_ago' => $post->time_ago,

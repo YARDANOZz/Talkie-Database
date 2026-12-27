@@ -555,4 +555,85 @@ class TalkieIntegrationTest extends TestCase
             ->assertOk()
             ->assertJsonPath('unread_count', 0);
     }
+
+    public function test_public_post_author_label_uses_display_name_and_username(): void
+    {
+        $email = 'jekjekk.label@unimal.ac.id';
+        $uid = 'firebase-author-label';
+
+        $this->withFirebaseToken($uid, $email);
+        $this->postJson('/api/users/sync', [
+            'email' => $email,
+            'display_name' => 'zaki',
+            'handle' => '@jekjekk',
+        ])->assertOk();
+
+        $legacy = MenfessPost::create([
+            'id' => 'menfess_author_label_legacy',
+            'user_email' => $email,
+            'author_name' => 'Dikirim publik (@jekjekk)',
+            'author_handle' => 'Baru saja • [Base Talkie (-Ikie!)]',
+            'time_ago' => 'Baru saja',
+            'content' => 'Postingan lama',
+            'tag' => '#Random',
+            'category' => 'Curhat',
+            'base_type' => 'Base Talkie (-Ikie!)',
+            'is_anonymous' => false,
+            'allow_comments' => true,
+            'is_user_post' => true,
+            'status' => 'published',
+        ]);
+
+        $this->flushHeaders();
+        $this->withHeaders(['Authorization' => '']);
+        $feed = $this->getJson('/api/menfess')->assertOk();
+        $legacyItem = collect($feed->json('data'))->firstWhere('id', $legacy->id);
+        $this->assertNotNull($legacyItem);
+        $this->assertSame('zaki (@jekjekk)', $legacyItem['author_name']);
+
+        $this->getJson('/api/menfess/' . $legacy->id)
+            ->assertOk()
+            ->assertJsonPath('data.author_name', 'zaki (@jekjekk)');
+
+        $this->getJson('/api/users/detail?email=' . urlencode($email))
+            ->assertOk()
+            ->assertJsonPath('posts.0.author_name', 'zaki (@jekjekk)');
+
+        $this->withFirebaseToken($uid, $email);
+        $this->postJson('/api/menfess', [
+            'id' => 'menfess_author_label_public',
+            'user_email' => $email,
+            'author_name' => 'Dikirim publik (@palsu)',
+            'author_handle' => 'Baru saja • [Base Talkie (-Ikie!)]',
+            'content' => 'Postingan publik baru',
+            'tag' => '#Random',
+            'is_anonymous' => false,
+        ])->assertCreated()
+            ->assertJsonPath('data.author_name', 'zaki (@jekjekk)');
+        $this->assertDatabaseHas('menfess_posts', [
+            'id' => 'menfess_author_label_public',
+            'author_name' => 'zaki (@jekjekk)',
+        ]);
+
+        $this->postJson('/api/menfess', [
+            'id' => 'menfess_author_label_anonymous',
+            'user_email' => $email,
+            'author_name' => 'Dikirim secara Anonim',
+            'author_handle' => 'Baru saja • [Base Talkie (-Ikie!)]',
+            'content' => 'Postingan anonim',
+            'tag' => '#Random',
+            'is_anonymous' => true,
+        ])->assertCreated()
+            ->assertJsonPath('data.author_name', 'Dikirim secara Anonim');
+
+        $this->postJson('/api/users/profile', [
+            'display_name' => 'Zaki Baru',
+            'handle' => 'jekjekk_baru',
+        ])->assertOk();
+
+        $updatedFeed = $this->getJson('/api/menfess')->assertOk();
+        $updatedLegacy = collect($updatedFeed->json('data'))->firstWhere('id', $legacy->id);
+        $this->assertNotNull($updatedLegacy);
+        $this->assertSame('Zaki Baru (@jekjekk_baru)', $updatedLegacy['author_name']);
+    }
 }
