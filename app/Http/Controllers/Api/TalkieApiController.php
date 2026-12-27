@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\ChatMessage;
+use App\Models\ChatPollVote;
 use App\Models\ChatRoom;
 use App\Models\MenfessComment;
 use App\Models\MenfessCommentLike;
@@ -827,6 +828,85 @@ class TalkieApiController extends Controller
         ]);
     }
 
+    public function uploadMenfessVideo(Request $request): JsonResponse
+    {
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
+        }
+
+        $allowedMimes = 'mp4,mov,webm,mkv,avi,m4v,3gp';
+        $validator = Validator::make($request->all(), [
+            'video' => ['required', 'file', "mimes:{$allowedMimes}", 'max:51200'],
+        ], [
+            'video.required' => 'File video wajib dikirim.',
+            'video.uploaded' => 'File video gagal diunggah.',
+            'video.file' => 'File video tidak valid.',
+            'video.mimes' => 'Format video harus MP4, MOV, WEBM, MKV, AVI, M4V, atau 3GP.',
+            'video.max' => 'Ukuran video maksimal 50 MB.',
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json([
+                'message' => $validator->errors()->first('video'),
+                'errors' => $validator->errors(),
+            ], 422);
+        }
+
+        $file = $request->file('video');
+        $extension = strtolower((string) $file->getClientOriginalExtension());
+        $allowedExtensions = ['mp4', 'mov', 'webm', 'mkv', 'avi', 'm4v', '3gp', 'mpeg', 'mpg'];
+        if ($extension === '' || ! in_array($extension, $allowedExtensions, true)) {
+            return response()->json([
+                'message' => 'Format video harus MP4, MOV, WEBM, MKV, AVI, M4V, atau 3GP.',
+            ], 422);
+        }
+
+        $path = 'menfess/videos/' . Str::uuid()->toString() . '.' . $extension;
+        $stream = fopen($file->getRealPath(), 'r');
+
+        if ($stream === false) {
+            return response()->json([
+                'message' => 'File video tidak dapat dibaca.',
+            ], 422);
+        }
+
+        try {
+            $disk = Storage::disk('cloudinary');
+
+            if (! $disk->put($path, $stream)) {
+                throw new \RuntimeException('Gagal menyimpan video ke Cloudinary.');
+            }
+
+            $url = $disk->url($path);
+        } catch (\Throwable $e) {
+            report($e);
+
+            return response()->json([
+                'message' => 'Gagal mengunggah video ke Cloudinary.',
+            ], 500);
+        } finally {
+            if (is_resource($stream)) {
+                fclose($stream);
+            }
+        }
+
+        $host = strtolower((string) parse_url($url, PHP_URL_HOST));
+        $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
+        $isCloudinaryHost = $host === 'res.cloudinary.com' || str_ends_with($host, '.cloudinary.com');
+
+        if ($scheme !== 'https' || ! $isCloudinaryHost) {
+            return response()->json([
+                'message' => 'URL video Cloudinary tidak valid.',
+            ], 500);
+        }
+
+        return response()->json([
+            'status' => 'ok',
+            'video_url' => $url,
+        ]);
+    }
+
     public function toggleLike(Request $request, string $id): JsonResponse
     {
         $user = $this->authenticatedUser($request);
@@ -1508,7 +1588,7 @@ class TalkieApiController extends Controller
             return response()->json(['message' => 'Email akun tidak tersedia.'], 422);
         }
 
-        $rooms = ChatRoom::with('messages')
+        $rooms = ChatRoom::with('messages.pollVotes')
             ->where(function ($q) use ($viewerEmail) {
                 $q->whereRaw('LOWER(creator_email) = ?', [$viewerEmail])
                     ->orWhereRaw('LOWER(recipient_email) = ?', [$viewerEmail]);
@@ -1536,7 +1616,7 @@ class TalkieApiController extends Controller
         }
 
         $viewerEmail = strtolower(trim((string) $user->email));
-        $room = ChatRoom::with('messages')->find($chatId);
+        $room = ChatRoom::with('messages.pollVotes')->find($chatId);
         if (! $room || ! $this->isChatParticipant($room, $viewerEmail)) {
             return response()->json(['message' => 'Chat room not found'], 404);
         }
@@ -1667,7 +1747,7 @@ class TalkieApiController extends Controller
             );
         }
 
-        $room->load('messages');
+        $room->load('messages.pollVotes');
         $peerMap = $this->buildChatPeerUserMap(collect([$room]), $senderEmail);
         $friendSet = $this->buildFriendEmailSet($senderEmail);
 
@@ -1857,7 +1937,7 @@ class TalkieApiController extends Controller
             );
         }
 
-        $room->load('messages');
+        $room->load('messages.pollVotes');
         $viewer = $authEmail;
         $peerMap = $this->buildChatPeerUserMap(collect([$room]), $viewer);
         $friendSet = $this->buildFriendEmailSet($viewer);
@@ -1966,6 +2046,67 @@ class TalkieApiController extends Controller
         }
 
         return response()->json(['status' => 'created', 'id' => $msg->id], 201);
+    }
+
+    public function voteChatPoll(Request $request, string $chatId, string $messageId): JsonResponse
+    {
+        $user = $this->authenticatedUser($request);
+        if (! $user) {
+            return response()->json(['message' => 'Profil pengguna belum tersinkron.'], 404);
+        }
+
+        $authEmail = strtolower(trim((string) $user->email));
+        $room = ChatRoom::find($chatId);
+        if (! $room || ! $this->isChatParticipant($room, $authEmail)) {
+            return response()->json(['message' => 'Chat room not found'], 404);
+        }
+
+        $message = ChatMessage::find($messageId);
+        if (! $message || $message->chat_room_id !== $room->id) {
+            return response()->json(['message' => 'Pesan tidak ditemukan.'], 404);
+        }
+        if ($message->type !== 'poll') {
+            return response()->json(['message' => 'Pesan ini bukan polling.'], 422);
+        }
+
+        $validated = $request->validate([
+            'option_index' => ['required', 'integer', 'min:0'],
+        ]);
+
+        $payload = json_decode((string) $message->text, true);
+        $options = is_array($payload) ? ($payload['options'] ?? null) : null;
+        $optionIndex = (int) $validated['option_index'];
+        if (! is_array($options) || $optionIndex >= count($options)) {
+            return response()->json(['message' => 'Opsi polling tidak valid.'], 422);
+        }
+
+        ChatPollVote::updateOrCreate(
+            [
+                'chat_message_id' => $message->id,
+                'voter_email' => $authEmail,
+            ],
+            [
+                'option_index' => $optionIndex,
+            ]
+        );
+
+        $counts = [];
+        $rows = ChatPollVote::where('chat_message_id', $message->id)
+            ->selectRaw('option_index, COUNT(*) as total')
+            ->groupBy('option_index')
+            ->get();
+        foreach ($rows as $row) {
+            $counts[(string) ((int) $row->option_index)] = (int) $row->total;
+        }
+
+        return response()->json([
+            'status' => 'ok',
+            'data' => [
+                'message_id' => $message->id,
+                'poll_votes' => (object) $counts,
+                'poll_my_vote' => $optionIndex,
+            ],
+        ]);
     }
 
     public function markChatAsRead(Request $request, string $chatId): JsonResponse
@@ -2743,7 +2884,7 @@ class TalkieApiController extends Controller
                     $isMe = $sender !== '' && $sender === $viewerEmail;
                 }
 
-                return [
+                $payload = [
                     'id' => $m->id,
                     'sender_email' => $m->sender_email,
                     'is_me' => $isMe,
@@ -2758,6 +2899,25 @@ class TalkieApiController extends Controller
                         ? 'read'
                         : ($m->delivered_at !== null ? 'delivered' : 'sent'),
                 ];
+
+                if ($m->type === 'poll') {
+                    $votes = $m->relationLoaded('pollVotes') ? $m->pollVotes : $m->pollVotes()->get();
+                    $counts = [];
+                    $myVote = null;
+                    foreach ($votes as $vote) {
+                        $index = (int) $vote->option_index;
+                        $key = (string) $index;
+                        $counts[$key] = ($counts[$key] ?? 0) + 1;
+                        if ($viewerEmail !== ''
+                            && strtolower(trim((string) $vote->voter_email)) === $viewerEmail) {
+                            $myVote = $index;
+                        }
+                    }
+                    $payload['poll_votes'] = (object) $counts;
+                    $payload['poll_my_vote'] = $myVote;
+                }
+
+                return $payload;
             })->values(),
         ];
     }

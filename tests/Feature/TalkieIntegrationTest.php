@@ -742,6 +742,101 @@ class TalkieIntegrationTest extends TestCase
             ->assertJsonPath('data.unread_count', 2);
     }
 
+    public function test_chat_poll_votes_are_persisted_and_visible_to_both_participants(): void
+    {
+        $this->postJson('/api/chats/chat_poll_1/messages/msg_poll_1/poll-vote', [
+            'option_index' => 1,
+        ])->assertUnauthorized();
+
+        $userA = 'poll.a.250121001@unimal.ac.id';
+        $userB = 'poll.b.250121002@unimal.ac.id';
+        $userC = 'poll.c.250121003@unimal.ac.id';
+        $uidA = 'firebase-poll-a';
+        $uidB = 'firebase-poll-b';
+        $uidC = 'firebase-poll-c';
+
+        $this->withFirebaseToken($uidA, $userA);
+        $this->postJson('/api/users/sync', ['email' => $userA])->assertOk();
+        $this->withFirebaseToken($uidB, $userB);
+        $this->postJson('/api/users/sync', ['email' => $userB])->assertOk();
+        $this->withFirebaseToken($uidC, $userC);
+        $this->postJson('/api/users/sync', ['email' => $userC])->assertOk();
+
+        $this->withFirebaseToken($uidA, $userA);
+        $this->postJson('/api/chats', [
+            'id' => 'chat_poll_1',
+            'recipient_email' => $userB,
+            'name' => 'Teman Poll',
+            'initial_message' => 'Halo poll',
+            'initial_message_id' => 'msg_poll_0',
+        ])->assertCreated();
+        $this->postJson('/api/chats/chat_poll_1/messages', [
+            'id' => 'msg_poll_1',
+            'text' => json_encode([
+                'question' => 'Pulang naik apa?',
+                'options' => ['Bus', 'Kereta', 'Pesawat'],
+            ]),
+            'type' => 'poll',
+            'last_message' => '📊 Poll: Pulang naik apa?',
+        ])->assertCreated();
+
+        $this->withFirebaseToken($uidB, $userB);
+        $voteResponse = $this->postJson('/api/chats/chat_poll_1/messages/msg_poll_1/poll-vote', [
+            'option_index' => 1,
+        ])->assertOk()
+            ->assertJsonPath('data.poll_my_vote', 1);
+        $this->assertSame(1, $voteResponse->json('data.poll_votes.1'));
+
+        $bView = $this->getJson('/api/chats/chat_poll_1')->assertOk();
+        $this->assertSame(1, $bView->json('data.messages.1.poll_my_vote'));
+        $this->assertSame(1, $bView->json('data.messages.1.poll_votes.1'));
+
+        $this->withFirebaseToken($uidA, $userA);
+        $aView = $this->getJson('/api/chats/chat_poll_1')->assertOk();
+        $this->assertNull($aView->json('data.messages.1.poll_my_vote'));
+        $this->assertSame(1, $aView->json('data.messages.1.poll_votes.1'));
+
+        $this->postJson('/api/chats/chat_poll_1/messages/msg_poll_1/poll-vote', [
+            'option_index' => 0,
+        ])->assertOk()->assertJsonPath('data.poll_my_vote', 0);
+
+        $this->withFirebaseToken($uidB, $userB);
+        $changedVote = $this->postJson('/api/chats/chat_poll_1/messages/msg_poll_1/poll-vote', [
+            'option_index' => 0,
+        ])->assertOk()
+            ->assertJsonPath('data.poll_my_vote', 0);
+        $this->assertSame(2, $changedVote->json('data.poll_votes.0'));
+        $this->assertNull($changedVote->json('data.poll_votes.1'));
+        $this->assertDatabaseCount('chat_poll_votes', 2);
+
+        $this->postJson('/api/chats/chat_poll_1/messages/msg_poll_1/poll-vote', [
+            'option_index' => 9,
+        ])->assertUnprocessable();
+
+        $this->withFirebaseToken($uidC, $userC);
+        $this->postJson('/api/chats/chat_poll_1/messages/msg_poll_1/poll-vote', [
+            'option_index' => 0,
+        ])->assertNotFound();
+    }
+
+    public function test_menfess_video_upload_requires_auth_and_valid_file(): void
+    {
+        $this->postJson('/api/menfess/video')->assertUnauthorized();
+
+        $email = 'video.menfess.250121004@unimal.ac.id';
+        $this->withFirebaseToken('firebase-menfess-video', $email);
+        $this->postJson('/api/users/sync', ['email' => $email])->assertOk();
+
+        $this->postJson('/api/menfess/video', [])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('video');
+
+        $badFile = \Illuminate\Http\UploadedFile::fake()->create('payload.exe', 10, 'application/octet-stream');
+        $this->post('/api/menfess/video', ['video' => $badFile], ['Accept' => 'application/json'])
+            ->assertUnprocessable()
+            ->assertJsonPath('message', 'Format video harus MP4, MOV, WEBM, MKV, AVI, M4V, atau 3GP.');
+    }
+
     public function test_chat_media_upload_requires_auth_and_valid_file(): void
     {
         $this->postJson('/api/chats/media')->assertUnauthorized();

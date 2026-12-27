@@ -4,6 +4,7 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class ChatMessage extends Model
 {
@@ -38,5 +39,10 @@ class ChatMessage extends Model
     public function chatRoom(): BelongsTo
     {
         return $this->belongsTo(ChatRoom::class, 'chat_room_id');
+    }
+
+    public function pollVotes(): HasMany
+    {
+        return $this->hasMany(ChatPollVote::class, 'chat_message_id');
     }
 }

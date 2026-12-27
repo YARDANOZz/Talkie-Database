@@ -27,6 +27,7 @@ Route::middleware(VerifyFirebaseIdToken::class)->group(function () {
     Route::post('/users/greet', [TalkieApiController::class, 'greetUser']);
 
     Route::post('/menfess/image', [TalkieApiController::class, 'uploadMenfessImage']);
+    Route::post('/menfess/video', [TalkieApiController::class, 'uploadMenfessVideo']);
     Route::post('/menfess', [TalkieApiController::class, 'storeMenfess']);
     Route::delete('/menfess/{id}', [TalkieApiController::class, 'destroyMenfess']);
     Route::post('/menfess/{id}/like', [TalkieApiController::class, 'toggleLike']);
@@ -48,5 +49,6 @@ Route::middleware(VerifyFirebaseIdToken::class)->group(function () {
     Route::post('/chats', [TalkieApiController::class, 'storeChat']);
     Route::post('/chats/media', [TalkieApiController::class, 'uploadChatMedia']);
     Route::post('/chats/{id}/messages', [TalkieApiController::class, 'storeChatMessage']);
+    Route::post('/chats/{id}/messages/{messageId}/poll-vote', [TalkieApiController::class, 'voteChatPoll']);
     Route::post('/chats/{id}/read', [TalkieApiController::class, 'markChatAsRead']);
 });
