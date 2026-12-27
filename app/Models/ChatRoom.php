@@ -43,6 +43,7 @@ class ChatRoom extends Model
     public function messages(): HasMany
     {
         return $this->hasMany(ChatMessage::class, 'chat_room_id')
-            ->orderBy('created_at');
+            ->orderBy('created_at')
+            ->orderBy('id');
     }
 }

@@ -1631,7 +1631,7 @@ class TalkieApiController extends Controller
                 'has_online_dot' => true,
                 'is_anonim' => false,
                 'is_teman' => $isFriend,
-                'unread_count' => $greetingText !== '' ? 1 : 0,
+                'unread_count' => 0,
                 'last_message' => $greetingText !== '' ? $greetingText : 'Mulai obrolan dengan sapaan!',
                 'last_time' => $timeStr,
             ]);
@@ -1793,6 +1793,9 @@ class TalkieApiController extends Controller
             }
             $room->last_message = $validated['initial_message'];
             $room->last_time = $timeStr;
+            if ($recipientEmail) {
+                $room->unread_count = (int) $room->unread_count + 1;
+            }
             $room->touch();
             $room->save();
         } else {
@@ -1813,7 +1816,7 @@ class TalkieApiController extends Controller
                 'has_online_dot' => $validated['has_online_dot'] ?? true,
                 'is_anonim' => $validated['is_anonim'] ?? true,
                 'is_teman' => $validated['is_teman'] ?? false,
-                'unread_count' => 0,
+                'unread_count' => $recipientEmail ? 1 : 0,
                 'last_message' => $validated['initial_message'],
                 'last_time' => $timeStr,
             ]);
@@ -2670,11 +2673,6 @@ class TalkieApiController extends Controller
         array $peerMap = [],
         array $friendSet = []
     ): array {
-        $lastMessage = $room->messages->last();
-        $hasForeignUnread = $viewerEmail !== ''
-            && $lastMessage !== null
-            && strtolower((string) ($lastMessage->sender_email ?? '')) !== $viewerEmail;
-
         $creator = strtolower((string) ($room->creator_email ?? ''));
         $recipient = strtolower((string) ($room->recipient_email ?? ''));
         $peerEmail = null;
@@ -2710,6 +2708,15 @@ class TalkieApiController extends Controller
             }
         }
 
+        $unreadCount = (int) $room->unread_count;
+        if ($viewerEmail !== '') {
+            $unreadCount = $room->messages->filter(function (ChatMessage $message) use ($viewerEmail) {
+                $sender = strtolower(trim((string) ($message->sender_email ?? '')));
+
+                return $sender !== '' && $sender !== $viewerEmail && $message->read_at === null;
+            })->count();
+        }
+
         return [
             'id' => $room->id,
             'creator_email' => $room->creator_email,
@@ -2726,7 +2733,7 @@ class TalkieApiController extends Controller
             'has_online_dot' => $room->has_online_dot,
             'is_anonim' => $room->is_anonim,
             'is_teman' => $isTeman,
-            'unread_count' => $hasForeignUnread ? max(1, $room->unread_count) : $room->unread_count,
+            'unread_count' => $unreadCount,
             'last_message' => $room->last_message,
             'last_time' => $room->last_time,
             'messages' => $room->messages->map(function (ChatMessage $m) use ($viewerEmail) {

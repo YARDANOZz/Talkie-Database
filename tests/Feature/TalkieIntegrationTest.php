@@ -673,7 +673,17 @@ class TalkieIntegrationTest extends TestCase
             ->assertJsonPath('data.messages.0.delivery_status', 'delivered');
 
         $this->withFirebaseToken($uidB, $userB);
+        $this->getJson('/api/chats?viewer_email=' . urlencode($userB))
+            ->assertOk()
+            ->assertJsonPath('data.0.unread_count', 1)
+            ->assertJsonPath('data.0.messages.0.is_me', false);
         $this->postJson('/api/chats/chat_ticks_1/read')->assertOk();
+        $this->getJson('/api/chats?viewer_email=' . urlencode($userB))
+            ->assertOk()
+            ->assertJsonPath('data.0.unread_count', 0);
+        $this->getJson('/api/chats/chat_ticks_1')
+            ->assertOk()
+            ->assertJsonPath('data.unread_count', 0);
 
         $this->withFirebaseToken($uidA, $userA);
         $this->getJson('/api/chats/chat_ticks_1')
@@ -686,6 +696,50 @@ class TalkieIntegrationTest extends TestCase
         $message = \App\Models\ChatMessage::findOrFail('msg_tick_1');
         $this->assertNotNull($message->delivered_at);
         $this->assertNotNull($message->read_at);
+    }
+
+    public function test_chat_room_returns_latest_messages_in_ascending_order(): void
+    {
+        $userA = 'latest.a.250121001@unimal.ac.id';
+        $userB = 'latest.b.250121002@unimal.ac.id';
+        $uidA = 'firebase-latest-a';
+        $uidB = 'firebase-latest-b';
+
+        $this->withFirebaseToken($uidA, $userA);
+        $this->postJson('/api/users/sync', ['email' => $userA])->assertOk();
+        $this->withFirebaseToken($uidB, $userB);
+        $this->postJson('/api/users/sync', ['email' => $userB])->assertOk();
+
+        $this->withFirebaseToken($uidA, $userA);
+        $this->postJson('/api/chats', [
+            'id' => 'chat_latest_1',
+            'recipient_email' => $userB,
+            'name' => 'Teman Terbaru',
+            'initial_message' => 'Pesan pertama',
+            'initial_message_id' => 'msg_latest_1',
+        ])->assertCreated();
+
+        $this->withFirebaseToken($uidB, $userB);
+        $this->postJson('/api/chats/chat_latest_1/messages', [
+            'id' => 'msg_latest_2',
+            'text' => 'Pesan kedua',
+            'type' => 'text',
+        ])->assertCreated();
+        $this->postJson('/api/chats/chat_latest_1/messages', [
+            'id' => 'msg_latest_3',
+            'text' => '{"question":"Pulang naik apa?","options":["Bus","Kereta"]}',
+            'type' => 'poll',
+            'last_message' => '📊 Poll: Pulang naik apa?',
+        ])->assertCreated();
+
+        $this->withFirebaseToken($uidA, $userA);
+        $this->getJson('/api/chats/chat_latest_1')
+            ->assertOk()
+            ->assertJsonPath('data.messages.0.id', 'msg_latest_1')
+            ->assertJsonPath('data.messages.1.id', 'msg_latest_2')
+            ->assertJsonPath('data.messages.2.id', 'msg_latest_3')
+            ->assertJsonPath('data.messages.2.type', 'poll')
+            ->assertJsonPath('data.unread_count', 2);
     }
 
     public function test_chat_media_upload_requires_auth_and_valid_file(): void
